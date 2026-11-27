@@ -8,7 +8,8 @@ would make cancellation arrive one generator frame late.
 
 from __future__ import annotations
 
-from typing import AsyncIterable, Protocol, runtime_checkable
+from collections.abc import AsyncIterable
+from typing import Any, Protocol, runtime_checkable
 
 from .types import (
     CancelResult,
@@ -21,6 +22,10 @@ from .types import (
     TaskContext,
 )
 
+#: P2-9 — le contrat *de fil* entre UH et UHB, publié dans `GET /status`.
+#: Majeure = forme des réponses (une différence n'est pas négociable, UH refuse
+#: d'appeler les outils) ; mineure = champs ajoutés seulement.
+WIRE: dict[str, Any] = {"name": "uh-uhb", "version": 1, "minor": 0}
 
 FUNCTIONS: tuple[str, ...] = (
     "execute_task",

@@ -27,6 +27,8 @@ import html
 from pathlib import Path
 from typing import Any
 
+from ..core.contract import WIRE
+
 #: The manual ships next to the package: `uhb/docs/`. Resolved from the module,
 #: never from the current directory, so it works from any working tree.
 DOCS_DIR = Path(__file__).resolve().parents[1] / "docs"
@@ -441,6 +443,8 @@ def status_payload(
     """
     return {
         "connected": True,
+        # P2-9 : UH lit ce bloc et refuse d'appeler les outils si la majeure diffère.
+        "contract": dict(WIRE),
         "version": version,
         "mode": mode,
         "harness": harness,
