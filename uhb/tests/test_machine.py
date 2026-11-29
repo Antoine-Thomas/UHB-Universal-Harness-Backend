@@ -324,6 +324,104 @@ def test_the_pull_route_starts_with_accept(server, monkeypatch, tmp_path: Path) 
     assert follow_status == 200 and follow["state"] == "done"
 
 
+def test_a_reader_holding_the_state_file_does_not_lose_the_final_state(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Un lecteur qui tient le fichier ne doit pas transformer un succès en échec.
+
+    Mesuré le 29/11 sous Windows : `os.replace` échoue avec WinError 5 tant qu'un
+    autre handle lit la cible ; le worker publiait `failed` alors que le
+    téléchargement avait réussi. Le panneau affichait « échec » pour un modèle
+    déjà présent.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 2.0, raising=False)
+    release = threading.Event()
+
+    def pull(tag: str, progress=None) -> dict:
+        def hold() -> None:
+            handle = open(  # noqa: SIM115 - le handle doit rester ouvert
+                tmp_path / "pull-lecteur.json", encoding="utf-8"
+            )
+            handle.read()
+            release.wait(3.0)
+            handle.close()
+
+        threading.Thread(target=hold, daemon=True).start()
+        time.sleep(0.15)  # le lecteur a le temps d'ouvrir le fichier
+        threading.Timer(0.25, release.set).start()
+        return {"status": "success"}
+
+    machine.start_pull("qwen2.5:7b", True, token="lecteur", pull_fn=pull)
+
+    assert _wait_done("lecteur")["state"] == "done"
+
+
+def test_a_file_that_stays_locked_names_a_lost_state_not_a_failed_download(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Écriture impossible = état perdu, pas « téléchargement échoué ».
+
+    Le pull a réussi ; c'est l'état qui n'a pas pu être écrit. Nommer l'échec du
+    pull ferait relancer un téléchargement d'un modèle déjà présent, et la cause
+    (un verrou sur un fichier) disparaîtrait derrière un faux diagnostic.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.1, raising=False)
+    held: list = []
+
+    def pull(tag: str, progress=None) -> dict:
+        def hold() -> None:
+            handle = open(  # noqa: SIM115 - le handle doit rester ouvert
+                tmp_path / "pull-verrou.json", encoding="utf-8"
+            )
+            handle.read()
+            held.append(handle)  # jamais relâché avant la fin du test
+
+        threading.Thread(target=hold, daemon=True).start()
+        time.sleep(0.05)
+        return {"status": "success"}
+
+    machine.start_pull("qwen2.5:7b", True, token="verrou", pull_fn=pull)
+
+    deadline = time.monotonic() + 5.0
+    state = machine.pull_status("verrou")
+    while state["state"] not in {"done", "failed", "state_lost"} and time.monotonic() < deadline:
+        time.sleep(0.02)
+        state = machine.pull_status("verrou")
+
+    assert state["state"] == "state_lost", state
+    assert "état" in state["error"] and "a réussi" in state["error"], state["error"]
+    for handle in held:
+        handle.close()
+
+
+def test_a_read_during_a_replacement_waits_instead_of_failing(tmp_path: Path, monkeypatch) -> None:
+    """Une lecture qui tombe pendant le remplacement attend, elle n'échoue pas.
+
+    Mesuré le 29/11 sur la suite UHB : `test_the_pull_route_starts_with_accept` a
+    échoué en `PermissionError: [Errno 13]` sur `read_text`, pendant qu'un worker
+    remplaçait le fichier d'état. Le fichier n'avait pas disparu : il changeait.
+    """
+    target = tmp_path / "pull-course.json"
+    target.write_text('{"state": "done"}', encoding="utf-8")
+    original = Path.read_text
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        if self == target and calls["n"] == 0:
+            calls["n"] += 1
+            raise PermissionError(13, "en cours de remplacement")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    read = getattr(machine, "_read_status", lambda path: json.loads(path.read_text(encoding="utf-8")))
+
+    assert read(target)["state"] == "done", "une course de lecture ne doit pas remonter"
+
+
 def test_the_catalog_lives_inside_the_package_so_it_ships() -> None:
     """Une politique absente du wheel, c'est un produit qui démarre sans catalogue."""
     assert machine.CATALOG_PATH.is_file()

@@ -468,6 +468,65 @@ def status_directory(status_dir: Path | None = None) -> Path:
     return Path.home() / ".uhb" / "models"
 
 
+#: Combien de temps une écriture d'état peut attendre un lecteur qui tient le
+#: fichier. Borné par le TEMPS, pas par un nombre d'essais : un antivirus ou
+#: l'indexeur Windows peut tenir un handle bien plus longtemps qu'un lecteur de
+#: test, et 10 essais de 20 ms (200 ms) ne couvrent pas ce cas. Attente croissante
+#: pour ne pas marteler le disque pendant deux secondes.
+STATE_WRITE_BUDGET = 2.0
+STATE_WRITE_FIRST_DELAY = 0.01
+STATE_WRITE_MAX_DELAY = 0.2
+
+
+class StateWriteLost(RuntimeError):
+    """L'état d'un téléchargement n'a pas pu être écrit, alors que le pull a tourné.
+
+    Distinct d'un échec de téléchargement : sur Windows, ``os.replace`` échoue
+    (WinError 5) tant qu'un autre handle lit le fichier — un panneau qui interroge
+    l'état toutes les 20 ms suffit. Confondre les deux fait afficher « échec » pour
+    un modèle déjà téléchargé, et pousse à relancer un pull inutile.
+    """
+
+
+#: États perdus, gardés en mémoire pour être servis même quand le fichier ne peut
+#: pas être remplacé : un état perdu doit rester LISIBLE, sinon le panneau voit un
+#: « starting » éternel et ne sait rien.
+_LOST_STATES: dict[str, dict[str, Any]] = {}
+_LOST_LOCK = threading.Lock()
+
+
+def _record_lost(
+    run_id: str,
+    entry_id: str,
+    mode: str,
+    *,
+    pull_succeeded: bool,
+    error: str,
+    pull_error: str | None = None,
+) -> None:
+    if pull_succeeded:
+        message = (
+            "état perdu : le téléchargement a réussi, mais l'état n'a pas pu être "
+            f"écrit ({error}). Le modèle est probablement présent ; ne pas relancer "
+            "un téléchargement."
+        )
+    else:
+        message = f"état perdu : l'état n'a pas pu être écrit ({error})."
+        if pull_error:
+            message += f" Téléchargement en échec par ailleurs : {pull_error}."
+    with _LOST_LOCK:
+        _LOST_STATES[run_id] = {
+            "id": run_id,
+            "entry_id": entry_id,
+            "mode": mode,
+            "state": "state_lost",
+            "error": message,
+            "persisted": False,
+        }
+        while len(_LOST_STATES) > 50:
+            _LOST_STATES.pop(next(iter(_LOST_STATES)))
+
+
 def start_pull(
     entry_id: str,
     accept: bool,
@@ -492,11 +551,30 @@ def start_pull(
     status_file = directory / f"pull-{run_id}.json"
 
     def write(payload: dict[str, Any]) -> None:
-        # Écriture atomique : le suiveur lit ce fichier pendant que le fil écrit,
-        # et un JSON à moitié écrit n'est pas un progrès, c'est une exception.
+        """Écrit l'état, en attendant un lecteur qui tient le fichier.
+
+        L'écriture reste atomique (tmp + ``os.replace``). Sur Windows, ``os.replace``
+        échoue avec WinError 5 tant qu'un autre handle lit la cible : un lecteur qui
+        interroge l'état toutes les 20 ms suffisait à transformer un succès en
+        « échec ». On réessaie donc jusqu'à ``STATE_WRITE_BUDGET``, attente
+        croissante, puis on lève : l'appelant doit alors dire « état perdu », pas
+        « téléchargement échoué ».
+        """
         temporary = status_file.with_suffix(".tmp")
         temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        os.replace(temporary, status_file)
+        deadline = time.monotonic() + STATE_WRITE_BUDGET
+        delay = STATE_WRITE_FIRST_DELAY
+        while True:
+            try:
+                os.replace(temporary, status_file)
+                return
+            except PermissionError as exc:
+                if time.monotonic() >= deadline:
+                    raise StateWriteLost(
+                        f"{status_file.name} est tenu par un autre lecteur : {exc}"
+                    ) from exc
+                time.sleep(delay)
+                delay = min(delay * 2, STATE_WRITE_MAX_DELAY)
 
     write(
         {
@@ -509,19 +587,19 @@ def start_pull(
     )
 
     def worker() -> None:
+        succeeded = False
         try:
-            last = (pull_fn or _ollama_pull)(
-                entry_id,
-                lambda progress: write(
-                    {
-                        "id": run_id,
-                        "entry_id": entry_id,
-                        "mode": mode,
-                        "state": "downloading",
-                        **progress,
-                    }
-                ),
+            progress = lambda update: write(  # fermeture courte
+                {
+                    "id": run_id,
+                    "entry_id": entry_id,
+                    "mode": mode,
+                    "state": "downloading",
+                    **update,
+                }
             )
+            last = (pull_fn or _ollama_pull)(entry_id, progress)
+            succeeded = True
             write(
                 {
                     "id": run_id,
@@ -531,16 +609,30 @@ def start_pull(
                     "result": last,
                 }
             )
-        except Exception as exc:  # noqa: BLE001 - the worker must record its failure
-            write(
-                {
-                    "id": run_id,
-                    "entry_id": entry_id,
-                    "mode": mode,
-                    "state": "failed",
-                    "error": str(exc),
-                }
+        except StateWriteLost as exc:
+            _record_lost(
+                run_id, entry_id, mode, pull_succeeded=succeeded, error=str(exc)
             )
+        except Exception as exc:  # noqa: BLE001 - the worker must record its failure
+            try:
+                write(
+                    {
+                        "id": run_id,
+                        "entry_id": entry_id,
+                        "mode": mode,
+                        "state": "failed",
+                        "error": str(exc),
+                    }
+                )
+            except StateWriteLost as lost:
+                _record_lost(
+                    run_id,
+                    entry_id,
+                    mode,
+                    pull_succeeded=False,
+                    error=str(lost),
+                    pull_error=str(exc),
+                )
 
     threading.Thread(target=worker, name=f"uhb-pull-{run_id}", daemon=True).start()
     return {
@@ -552,12 +644,43 @@ def start_pull(
     }
 
 
+def _read_status(target: Path) -> dict[str, Any]:
+    """Lit l'état, en réessayant quand le remplacement est en cours.
+
+    Sur Windows, une lecture qui tombe pendant ``os.replace`` peut échouer avec
+    ``PermissionError`` : mesuré le 29/11 sur la suite UHB elle-même
+    (``test_the_pull_route_starts_with_accept``, `read_text` → Errno 13). Le
+    fichier n'a pas disparu : il est en train d'être remplacé. Une absence réelle
+    reste une absence (404), une lecture en course attend.
+    """
+    deadline = time.monotonic() + STATE_WRITE_BUDGET
+    delay = STATE_WRITE_FIRST_DELAY
+    while True:
+        try:
+            return json.loads(target.read_text(encoding="utf-8"))
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, STATE_WRITE_MAX_DELAY)
+
+
 def pull_status(run_id: str, status_dir: Path | None = None) -> dict[str, Any]:
+    """L'état d'un pull : la mémoire d'abord, le fichier ensuite.
+
+    Un état perdu (fichier impossible à remplacer) n'existe QUE en mémoire : le
+    chercher sur disque rendrait l'ancien « starting » pour toujours, et le panneau
+    n'aurait aucun moyen de savoir que le téléchargement est terminé.
+    """
+    with _LOST_LOCK:
+        lost = _LOST_STATES.get(run_id)
+    if lost is not None:
+        return dict(lost)
     directory = status_directory(status_dir)
     target = directory / f"pull-{run_id}.json"
     if not target.is_file():
         raise MachineError(f"téléchargement inconnu : {run_id}", status=404)
-    return json.loads(target.read_text(encoding="utf-8"))
+    return _read_status(target)
 
 
 def uninstall_command(entry_id: str) -> str:
