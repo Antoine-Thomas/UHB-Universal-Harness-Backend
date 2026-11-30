@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -414,6 +415,38 @@ PULL_CONNECT_TIMEOUT = 10.0
 PULL_READ_TIMEOUT = 300.0
 
 
+def _ollama_endpoint(url: str) -> tuple[str, str, int, str]:
+    """Découpe `UHB_OLLAMA_URL` en ce que `http.client` attend, ou refuse.
+
+    Trois exigences, mesurées : un schéma `http(s)` (un `https://` ne doit pas
+    repartir en clair — vu le 30/11 : le faux serveur sans TLS a répondu 200), un
+    préfixe de chemin conservé (`/v1` → `/v1/api/pull`, comme le faisait `urlopen`),
+    et un port explicite.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in {"http", "https"}:
+        raise MachineError(
+            f"UHB_OLLAMA_URL doit être http(s) : {url or '(vide)'}", status=503
+        )
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = (parts.path.rstrip("/") or "") + "/api/pull"
+    return parts.scheme, host, port, path
+
+
+def _proxy_for(host: str) -> str | None:
+    """Le proxy qui s'appliquerait à cet hôte, ou None.
+
+    `urlopen` lisait `HTTP_PROXY`/`NO_PROXY` ; `http.client` ne lit rien. On ne
+    laisse pas ce changement passer en silence : si un proxy s'applique, le pull est
+    refusé avec sa raison plutôt que de contourner la configuration de l'opérateur.
+    """
+    proxies = urllib.request.getproxies()
+    if not proxies or urllib.request.proxy_bypass(host):
+        return None
+    return proxies.get("http") or proxies.get("https")
+
+
 def _ollama_pull(
     tag: str, on_progress: Callable[[dict[str, Any]], None] | None = None
 ) -> dict[str, Any]:
@@ -424,12 +457,25 @@ def _ollama_pull(
     `urlopen(timeout=…)`, un flux muet 2 s après la première ligne rendait
     « Ollama injoignable » (502) alors que la progression était reçue et que le
     téléchargement continuait — un 502 dit « relance le pull », ce qui est faux ici.
+
+    Ce qui est pris en charge : `http`, `https` (TLS), un préfixe de chemin.
+    Ce qui ne l'est pas : passer par un proxy — refusé nommément (503), parce que
+    `urlopen` le faisait et que `http.client` non. Ollama est un service local ;
+    un tunnel vers un Ollama distant n'est pas éprouvé ici.
     """
-    parts = urllib.parse.urlsplit(OLLAMA_URL)
-    host = parts.hostname or "127.0.0.1"
-    port = parts.port or (443 if parts.scheme == "https" else 80)
-    path = (parts.path.rstrip("/") or "") + "/api/pull"
-    connection = http.client.HTTPConnection(host, port, timeout=PULL_CONNECT_TIMEOUT)
+    scheme, host, port, path = _ollama_endpoint(OLLAMA_URL)
+    proxy = _proxy_for(host)
+    if proxy:
+        raise MachineError(
+            f"UHB_OLLAMA_URL={OLLAMA_URL} passerait par le proxy {proxy} : non pris en "
+            "charge. Ollama doit être joignable directement — retirer HTTP_PROXY / "
+            "HTTPS_PROXY, ou ajouter l'hôte à NO_PROXY.",
+            status=503,
+        )
+    factory = (
+        http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
+    )
+    connection = factory(host, port, timeout=PULL_CONNECT_TIMEOUT)
     last: dict[str, Any] = {}
     try:
         try:

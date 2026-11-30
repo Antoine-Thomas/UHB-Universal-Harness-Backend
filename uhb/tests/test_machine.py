@@ -628,6 +628,9 @@ def test_two_successive_pulls_of_the_same_entry_get_distinct_ids(server, monkeyp
     assert first["id"] != second["id"], "deux pulls ne peuvent pas partager un fichier d'état"
 
 
+_SEEN: dict[str, str] = {}
+
+
 class _FakeOllama(BaseHTTPRequestHandler):
     """Un Ollama qui envoie une ligne, se tait, puis termine."""
 
@@ -639,6 +642,7 @@ class _FakeOllama(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson")
         self.end_headers()
+        _SEEN["path"] = self.path
         self.wfile.write(b'{"status":"pulling"}\n')
         self.wfile.flush()
         time.sleep(self.silence)
@@ -659,6 +663,82 @@ def fake_ollama(silence: float):
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+def test_an_https_url_is_contacted_over_tls(monkeypatch) -> None:
+    """`https://` ne doit pas être dégradé en clair.
+
+    Mesuré le 30/11 : après le passage à `http.client`, une URL `https://127.0.0.1:…`
+    envoyait une requête EN CLAIR — le faux serveur sans TLS a répondu 200. `urlopen`
+    faisait du TLS ; `HTTPConnection` n'en fait pas.
+    """
+    used: dict = {}
+
+    class Recorder:
+        def __init__(self, host, port, timeout=None):
+            used.update({"class": "https", "host": host, "port": port})
+
+        def connect(self):
+            raise OSError("arrêt du test avant toute requête")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(machine.http.client, "HTTPSConnection", Recorder)
+    monkeypatch.setattr(machine, "OLLAMA_URL", "https://ollama.example:8443/v1")
+
+    with pytest.raises(machine.MachineError):
+        machine._ollama_pull("modele")
+
+    assert used.get("class") == "https" and used.get("port") == 8443, used
+
+
+def test_a_prefixed_url_keeps_its_path(monkeypatch) -> None:
+    """`UHB_OLLAMA_URL` avec un préfixe : le chemin d'avant doit survivre."""
+    with fake_ollama(silence=0.01) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", f"{url}/v1")
+        machine._ollama_pull("modele")
+
+    assert _SEEN.get("path") == "/v1/api/pull", _SEEN
+
+
+def test_a_non_http_scheme_is_refused_by_name(monkeypatch) -> None:
+    """Un schéma qui n'est pas http(s) est refusé, pas tenté."""
+    monkeypatch.setattr(machine, "OLLAMA_URL", "ftp://127.0.0.1:2121")
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("modele")
+
+    assert caught.value.status == 503
+    assert "http(s)" in str(caught.value)
+
+
+def test_a_proxy_environment_is_refused_with_its_reason(monkeypatch) -> None:
+    """`urlopen` lisait HTTP_PROXY ; `http.client` non. Le dire, pas l'ignorer."""
+    monkeypatch.setattr(machine, "OLLAMA_URL", "http://127.0.0.1:11434")
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda host: False)
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("modele")
+
+    assert caught.value.status == 503
+    assert "proxy" in str(caught.value)
+
+
+def test_a_host_exempted_from_the_proxy_is_still_pulled(monkeypatch) -> None:
+    """NO_PROXY couvre l'hôte : le pull passe, sans tunnel."""
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda host: True)
+    with fake_ollama(silence=0.01) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", url)
+        last = machine._ollama_pull("modele")
+
+    assert last["status"] == "success"
 
 
 def test_a_silent_stream_names_the_inactivity_not_an_unreachable_host(monkeypatch) -> None:
