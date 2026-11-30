@@ -531,6 +531,103 @@ def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) ->
     assert [path.name for path in tmp_path.glob("*.tmp")] == []
 
 
+class _FrozenClock:
+    """Une horloge figée pour `machine.time`, monotonic laissée réelle.
+
+    Sans elle, deux POST dans la même seconde ne sont pas reproductibles : le test
+    dépendrait de la chance de tomber sur le même tick.
+    """
+
+    def __init__(self, fixed: float) -> None:
+        self._fixed = fixed
+
+    def time(self) -> float:
+        return self._fixed
+
+    def time_ns(self) -> int:
+        return int(self._fixed * 1_000_000_000)
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def strftime(self, *args, **kwargs) -> str:
+        return time.strftime(*args, **kwargs)
+
+
+def test_a_second_pull_of_the_same_entry_is_refused_with_the_running_id(
+    server, monkeypatch,
+) -> None:
+    """Deux clics sur le même modèle : un seul téléchargement.
+
+    Mesuré le 30/11 : deux `start_pull` de la même entrée dans la même seconde
+    donnaient le même `run_id` et le même fichier d'état — le second écrasait le
+    suivi du premier. Un refus 409 qui NOMME le run en cours vaut mieux qu'un
+    second téléchargement silencieux.
+    """
+    release = threading.Event()
+
+    def slow_pull(tag: str, progress=None) -> dict:
+        release.wait(5.0)
+        return {"status": "success"}
+
+    monkeypatch.setattr(machine, "_ollama_pull", slow_pull)
+
+    first_status, first = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+    second_status, second = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+    release.set()
+
+    assert first_status == 202, first
+    assert second_status == 409, (second_status, second)
+    assert first["id"] in json.dumps(second, ensure_ascii=False), second
+
+
+def test_an_old_state_file_does_not_block_a_new_pull(server, tmp_path: Path, monkeypatch) -> None:
+    """Un « downloading » d'hier n'est pas un pull en cours."""
+    state = tmp_path / "state"
+    state.mkdir()
+    old = state / "pull-1795000000-qwen2.5-7b.json"
+    old.write_text(
+        '{"id": "1795000000-qwen2.5-7b", "entry_id": "qwen2.5:7b", "state": "downloading"}',
+        encoding="utf-8",
+    )
+    stale = time.time() - 2 * 24 * 3600
+    os.utime(old, (stale, stale))
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(state))
+    monkeypatch.setattr(machine, "_ollama_pull", lambda tag, progress=None: {"status": "success"})
+
+    status, data = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+
+    assert status == 202, (status, data)
+
+
+def test_two_successive_pulls_of_the_same_entry_get_distinct_ids(server, monkeypatch) -> None:
+    """Une horloge à la seconde ne suffit pas : deux pulls complets la même seconde."""
+    monkeypatch.setattr(machine, "time", _FrozenClock(1796000000.0))
+    monkeypatch.setattr(machine, "_ollama_pull", lambda tag, progress=None: {"status": "success"})
+
+    first_status, first = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+    assert first_status == 202, first
+    _wait_done(first["id"])
+
+    second_status, second = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+
+    assert second_status == 202, second
+    assert first["id"] != second["id"], "deux pulls ne peuvent pas partager un fichier d'état"
+
+
 class _FakeOllama(BaseHTTPRequestHandler):
     """Un Ollama qui envoie une ligne, se tait, puis termine."""
 

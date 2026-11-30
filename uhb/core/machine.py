@@ -619,6 +619,35 @@ def _record_lost(
             _LOST_STATES.pop(next(iter(_LOST_STATES)))
 
 
+#: Fenêtre pendant laquelle un état `starting`/`downloading` compte comme « en cours ».
+#: Le worker réécrit l'état à chaque ligne du flux, et le budget de lecture vaut 300 s :
+#: au-delà de dix minutes sans écriture, le fichier est un vestige, pas un pull vivant.
+ACTIVE_PULL_WINDOW = 600.0
+
+
+def _active_pull(directory: Path, entry_id: str) -> str | None:
+    """Le run_id d'un pull DÉJÀ EN COURS pour cette entrée, s'il y en a un.
+
+    « En cours » = état `starting`/`downloading` ET fichier récent. L'ancienneté
+    compte autant que l'état : un worker tué laisse un `downloading` pour toujours,
+    et un fichier d'hier ne doit pas empêcher un téléchargement d'aujourd'hui. Un
+    état illisible n'est pas un pull en cours — on ne bloque pas sur un JSON tronqué.
+    """
+    now = time.time()
+    for path in sorted(directory.glob("pull-*.json")):
+        try:
+            if now - path.stat().st_mtime > ACTIVE_PULL_WINDOW:
+                continue
+            state = _read_status(path)
+        except (OSError, ValueError):
+            continue
+        if state.get("entry_id") != entry_id:
+            continue
+        if state.get("state") in {"starting", "downloading"}:
+            return str(state.get("id") or path.name[len("pull-") : -len(".json")])
+    return None
+
+
 def start_pull(
     entry_id: str,
     accept: bool,
@@ -635,11 +664,19 @@ def start_pull(
     measured = profile if profile is not None else measure_profile()
     mode = authorise_pull(entry, measured, accept)
 
-    run_id = _sanitise_run_id(
-        token or f"{int(time.time())}-{entry_id.replace(':', '-').replace('/', '-')}"
-    )
     directory = status_directory(status_dir)
     directory.mkdir(parents=True, exist_ok=True)
+    running = _active_pull(directory, entry_id)
+    if running is not None:
+        raise MachineError(f"téléchargement déjà en cours : {running}", status=409)
+    # Un identifiant à la seconde collisionne : deux clics, ou deux pulls successifs
+    # dans la même seconde, écrasaient le même fichier d'état. Nanosecondes + 3 octets
+    # aléatoires, et tout reste dans la liste blanche des noms de fichier.
+    run_id = _sanitise_run_id(
+        token
+        or f"{time.time_ns()}-{entry_id.replace(':', '-').replace('/', '-')}"
+        f"-{os.urandom(3).hex()}"
+    )
     status_file = directory / f"pull-{run_id}.json"
 
     def write(payload: dict[str, Any]) -> None:
