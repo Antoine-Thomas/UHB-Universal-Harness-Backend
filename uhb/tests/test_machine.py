@@ -529,6 +529,60 @@ def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) ->
     assert [path.name for path in tmp_path.glob("*.tmp")] == []
 
 
+@pytest.mark.parametrize(
+    "run_id",
+    [
+        "a/../../secret",
+        "..\\secret",
+        "../secret",
+        "x/y",
+        "/etc/passwd",
+        "C:/x",
+        "",
+        "..",
+        "a/..",
+        "%2e%2e/secret",
+        "n" * 10_000,
+    ],
+)
+def test_the_pull_route_refuses_a_run_id_that_is_a_path(
+    server, tmp_path: Path, monkeypatch, run_id: str,
+) -> None:
+    """Le run_id vient de l'URL : il ne doit jamais devenir un chemin.
+
+    Mesuré le 30/11 : `pull_status("a/../../secret")` rendait le contenu d'un
+    `secret.json` situé dans le PARENT du dossier d'état, sans que le dossier
+    `pull-a` existe — Windows normalise `..` lexicalement. `fail-closed` veut dire
+    qu'un identifiant qui n'est pas un nom de fichier est refusé, pas interprété.
+    """
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "pull-reel.json").write_text('{"state": "done"}', encoding="utf-8")
+    secret = tmp_path / "secret.json"  # parent du dossier d'état, hors périmètre
+    secret.write_text('{"secret": "hors du dossier"}', encoding="utf-8")
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(state))
+
+    status, data = _call(server, "GET", f"/models/pull/{run_id}")
+
+    assert status == 404, (status, data)
+    assert "hors du dossier" not in json.dumps(data, ensure_ascii=False), data
+
+
+def test_a_legitimate_run_id_still_reads_its_state(server, tmp_path: Path, monkeypatch) -> None:
+    """La validation ne doit pas casser l'identifiant que le produit fabrique."""
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "pull-1795989148-qwen2.5-7b.json").write_text(
+        '{"state": "done", "id": "1795989148-qwen2.5-7b"}', encoding="utf-8"
+    )
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(state))
+
+    status, data = _call(server, "GET", "/models/pull/1795989148-qwen2.5-7b")
+
+    assert status == 200, (status, data)
+    assert data["state"] == "done"
+
+
 def test_the_catalog_lives_inside_the_package_so_it_ships() -> None:
     """Une politique absente du wheel, c'est un produit qui démarre sans catalogue."""
     assert machine.CATALOG_PATH.is_file()

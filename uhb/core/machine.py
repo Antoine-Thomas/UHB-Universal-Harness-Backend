@@ -458,6 +458,36 @@ def authorise_pull(entry: dict[str, Any], profile: dict[str, Any], accept: bool)
     )
 
 
+#: Un `run_id` vient de l'URL (`/models/pull/<run_id>`) : c'est un NOM, jamais un
+#: chemin. Liste blanche stricte, et 128 caractères — au-delà, ce n'est pas un
+#: identifiant que le produit fabrique.
+RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _safe_run_id(run_id: Any) -> str:
+    """Rend un `run_id` utilisable comme nom de fichier, ou refuse.
+
+    Mesuré le 30/11 : `pull_status("a/../../secret")` rendait le contenu d'un
+    `secret.json` situé dans le PARENT du dossier d'état. Sous Windows, `..` est
+    normalisé lexicalement, donc `pull-a/..` annule le préfixe sans que `pull-a`
+    existe ; sous POSIX il suffit qu'un tel dossier existe. La construction
+    `directory / f"pull-{run_id}.json"` ne protège de rien : elle recopie.
+
+    Un identifiant qui n'est pas un nom est refusé AVANT toute construction de
+    chemin, et le message ne le répète pas — un run_id de 10 000 caractères n'a
+    rien à faire dans une réponse ni dans un journal.
+    """
+    if not isinstance(run_id, str) or ".." in run_id or not RUN_ID_PATTERN.fullmatch(run_id):
+        raise MachineError("téléchargement inconnu", status=404)
+    return run_id
+
+
+def _sanitise_run_id(raw: str) -> str:
+    """Fabrique un identifiant sur : ce que le produit écrit, il doit le relire."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-")
+    return (cleaned or "pull")[:128]
+
+
 def status_directory(status_dir: Path | None = None) -> Path:
     """Where pull progress lives. Overridable so tests never touch the real home."""
     if status_dir is not None:
@@ -557,7 +587,7 @@ def start_pull(
     measured = profile if profile is not None else measure_profile()
     mode = authorise_pull(entry, measured, accept)
 
-    run_id = (
+    run_id = _sanitise_run_id(
         token or f"{int(time.time())}-{entry_id.replace(':', '-').replace('/', '-')}"
     )
     directory = status_directory(status_dir)
@@ -703,10 +733,15 @@ def pull_status(run_id: str, status_dir: Path | None = None) -> dict[str, Any]:
         lost = _LOST_STATES.get(run_id)
     if lost is not None:
         return dict(lost)
+    run_id = _safe_run_id(run_id)
     directory = status_directory(status_dir)
-    target = directory / f"pull-{run_id}.json"
+    target = (directory / f"pull-{run_id}.json").resolve()
+    # Ceinture et bretelles : même si la liste blanche évoluait, le fichier lu doit
+    # rester dans le dossier d'état. Un `..` qui passe malgré tout ne sort pas d'ici.
+    if target.parent != directory.resolve():
+        raise MachineError("téléchargement inconnu", status=404)
     if not target.is_file():
-        raise MachineError(f"téléchargement inconnu : {run_id}", status=404)
+        raise MachineError("téléchargement inconnu", status=404)
     return _read_status(target)
 
 
