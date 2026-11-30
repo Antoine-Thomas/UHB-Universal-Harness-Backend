@@ -16,6 +16,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -325,33 +326,36 @@ def test_the_pull_route_starts_with_accept(server, monkeypatch, tmp_path: Path) 
     assert follow_status == 200 and follow["state"] == "done"
 
 
-def test_a_reader_holding_the_state_file_does_not_lose_the_final_state(
+def test_a_refused_replacement_does_not_lose_the_final_state(
     tmp_path: Path, monkeypatch,
 ) -> None:
-    """Un lecteur qui tient le fichier ne doit pas transformer un succès en échec.
+    """Un refus passager du remplacement ne doit pas perdre un succès.
 
     Mesuré le 29/11 sous Windows : `os.replace` échoue avec WinError 5 tant qu'un
     autre handle lit la cible ; le worker publiait `failed` alors que le
-    téléchargement avait réussi. Le panneau affichait « échec » pour un modèle
-    déjà présent.
+    téléchargement avait réussi.
+
+    Le refus est SIMULE, pas provoqué par un vrai handle : sous POSIX `rename()`
+    réussit sur un fichier ouvert, donc un test à vrai handle passe là-bas même
+    SANS le correctif et ne prouve rien. Le même scénario (trois refus, puis
+    succès) est ici éprouvé sur les trois OS.
     """
     monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
     monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
     monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 2.0, raising=False)
-    release = threading.Event()
+    real_replace = os.replace
+    refusals = {"left": 0}
+
+    def refuse_three_times(src, dst):
+        if refusals["left"] > 0:
+            refusals["left"] -= 1
+            raise PermissionError(13, "la cible est tenue par un lecteur")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(machine.os, "replace", refuse_three_times)
 
     def pull(tag: str, progress=None) -> dict:
-        def hold() -> None:
-            handle = open(  # noqa: SIM115 - le handle doit rester ouvert
-                tmp_path / "pull-lecteur.json", encoding="utf-8"
-            )
-            handle.read()
-            release.wait(3.0)
-            handle.close()
-
-        threading.Thread(target=hold, daemon=True).start()
-        time.sleep(0.15)  # le lecteur a le temps d'ouvrir le fichier
-        threading.Timer(0.25, release.set).start()
+        refusals["left"] = 3  # l'écriture finale sera refusée trois fois
         return {"status": "success"}
 
     machine.start_pull("qwen2.5:7b", True, token="lecteur", pull_fn=pull)
@@ -367,36 +371,33 @@ def test_a_file_that_stays_locked_names_a_lost_state_not_a_failed_download(
     Le pull a réussi ; c'est l'état qui n'a pas pu être écrit. Nommer l'échec du
     pull ferait relancer un téléchargement d'un modèle déjà présent, et la cause
     (un verrou sur un fichier) disparaîtrait derrière un faux diagnostic.
+
+    Refus simulé (voir le test précédent) : sous POSIX un handle ouvert ne bloque
+    pas `os.replace`, donc un verrou « réel » n'y produirait jamais cet état.
     """
     monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
     monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
     monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.1, raising=False)
-    held: list = []
+    real_replace = os.replace
+    calls = {"n": 0}
 
-    def pull(tag: str, progress=None) -> dict:
-        def hold() -> None:
-            handle = open(  # noqa: SIM115 - le handle doit rester ouvert
-                tmp_path / "pull-verrou.json", encoding="utf-8"
-            )
-            handle.read()
-            held.append(handle)  # jamais relâché avant la fin du test
+    def refuse_after_start(src, dst):
+        calls["n"] += 1
+        if calls["n"] > 1:  # le premier remplacement (« starting ») passe
+            raise PermissionError(13, "la cible est tenue par un lecteur")
+        return real_replace(src, dst)
 
-        threading.Thread(target=hold, daemon=True).start()
-        time.sleep(0.05)
-        return {"status": "success"}
+    monkeypatch.setattr(machine.os, "replace", refuse_after_start)
 
-    machine.start_pull("qwen2.5:7b", True, token="verrou", pull_fn=pull)
+    machine.start_pull(
+        "qwen2.5:7b", True, token="verrou",
+        pull_fn=lambda tag, progress=None: {"status": "success"},
+    )
 
-    deadline = time.monotonic() + 5.0
-    state = machine.pull_status("verrou")
-    while state["state"] not in {"done", "failed", "state_lost"} and time.monotonic() < deadline:
-        time.sleep(0.02)
-        state = machine.pull_status("verrou")
+    state = _wait_done("verrou")
 
     assert state["state"] == "state_lost", state
     assert "état" in state["error"] and "a réussi" in state["error"], state["error"]
-    for handle in held:
-        handle.close()
 
 
 def test_a_read_during_a_replacement_waits_instead_of_failing(tmp_path: Path, monkeypatch) -> None:
@@ -428,36 +429,79 @@ def test_a_locked_progress_update_does_not_abort_the_download(
 ) -> None:
     """Une mise à jour d'affichage perdue ne doit pas tuer le téléchargement.
 
-    `progress()` passe par `write()` : si le fichier est tenu plus longtemps que
-    le budget, l'exception remonte DANS le pull (`_ollama_pull` appelle
-    `on_progress` sans try) et interrompt le téléchargement pour une écriture
-    d'affichage. La progression est au mieux-effort : le tick suivant réessaie,
-    seule l'écriture finale fait foi.
+    `progress()` passe par `write()` : si l'écriture échoue, l'exception remonte
+    DANS le pull (`_ollama_pull` appelle `on_progress` sans try) et interrompt le
+    téléchargement pour une simple écriture d'affichage. La progression est au
+    mieux-effort : seule l'écriture finale fait foi.
+
+    Refus simulé pendant les seules écritures de progression, succès pour l'état
+    final : le scénario tient sur les trois OS, là où un handle réel ne bloque
+    que sous Windows.
     """
     monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
     monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
     monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.05, raising=False)
+    real_replace = os.replace
+    refusing = {"on": False}
+
+    def refuse_while_on(src, dst):
+        if refusing["on"]:
+            raise PermissionError(13, "la cible est tenue par un lecteur")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(machine.os, "replace", refuse_while_on)
+
+    def pull(tag: str, progress=None) -> dict:
+        refusing["on"] = True  # l'écriture de progression est refusée…
+        progress({"completed": 1, "total": 2})
+        refusing["on"] = False  # …l'état final, lui, passe
+        return {"status": "success"}
+
+    machine.start_pull("qwen2.5:7b", True, token="progression", pull_fn=pull)
+
+    assert _wait_done("progression")["state"] == "done"
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason=(
+        "un handle ouvert ne bloque `os.replace` que sous Windows : c'est le "
+        "mécanisme réel du défaut, et `rename()` réussit sur un fichier ouvert "
+        "sous POSIX. Ce test ne prouve rien ailleurs, il est donc sauté là-bas "
+        "plutôt que compté vert."
+    ),
+)
+def test_windows_a_real_open_handle_still_lets_the_final_state_land(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Le mécanisme réel, sans simulation : un handle Windows bloque le remplacement.
+
+    Les autres tests simulent le refus pour être portables ; celui-ci tient
+    réellement le fichier ouvert, comme le panneau le fait en interrogeant l'état
+    toutes les 20 ms. Il resterait vrai même si la simulation changeait de forme.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 2.0, raising=False)
     release = threading.Event()
 
     def pull(tag: str, progress=None) -> dict:
         def hold() -> None:
             handle = open(  # noqa: SIM115 - le handle doit rester ouvert
-                tmp_path / "pull-progression.json", encoding="utf-8"
+                tmp_path / "pull-handle.json", encoding="utf-8"
             )
             handle.read()
             release.wait(3.0)
             handle.close()
 
         threading.Thread(target=hold, daemon=True).start()
-        time.sleep(0.1)
-        progress({"completed": 1, "total": 2})
-        release.set()
-        time.sleep(0.05)
+        time.sleep(0.15)  # le lecteur a le temps d'ouvrir le fichier
+        threading.Timer(0.3, release.set).start()
         return {"status": "success"}
 
-    machine.start_pull("qwen2.5:7b", True, token="progression", pull_fn=pull)
+    machine.start_pull("qwen2.5:7b", True, token="handle", pull_fn=pull)
 
-    assert _wait_done("progression")["state"] == "done"
+    assert _wait_done("handle")["state"] == "done"
 
 
 def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) -> None:
