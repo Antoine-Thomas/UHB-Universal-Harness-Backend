@@ -495,6 +495,20 @@ _LOST_STATES: dict[str, dict[str, Any]] = {}
 _LOST_LOCK = threading.Lock()
 
 
+def _discard(path: Path) -> None:
+    """Supprime un temporaire, sans masquer l'échec qui a mené ici.
+
+    Sous Windows, le verrou qui empêche ``os.replace`` empêche souvent ``unlink`` :
+    le temporaire survit alors, sans conséquence — les lecteurs ne lisent que le
+    fichier d'état, et l'écriture suivante le réécrit. Un ``unlink`` en échec ne
+    doit jamais remplacer l'erreur d'origine.
+    """
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _record_lost(
     run_id: str,
     entry_id: str,
@@ -570,6 +584,7 @@ def start_pull(
                 return
             except PermissionError as exc:
                 if time.monotonic() >= deadline:
+                    _discard(temporary)
                     raise StateWriteLost(
                         f"{status_file.name} est tenu par un autre lecteur : {exc}"
                     ) from exc
@@ -589,15 +604,27 @@ def start_pull(
     def worker() -> None:
         succeeded = False
         try:
-            progress = lambda update: write(  # fermeture courte
-                {
-                    "id": run_id,
-                    "entry_id": entry_id,
-                    "mode": mode,
-                    "state": "downloading",
-                    **update,
-                }
-            )
+            def progress(update: dict[str, Any]) -> None:
+                """Met à jour l'affichage, au mieux.
+
+                `_ollama_pull` appelle ce rappel sans try : une ``StateWriteLost``
+                levée ici remonterait DANS le pull et couperait le flux. Un tick
+                d'affichage perdu se rattrape au suivant ; seule l'écriture finale
+                fait foi, et c'est elle qui décide entre « done » et « état perdu ».
+                """
+                try:
+                    write(
+                        {
+                            "id": run_id,
+                            "entry_id": entry_id,
+                            "mode": mode,
+                            "state": "downloading",
+                            **update,
+                        }
+                    )
+                except StateWriteLost:
+                    pass
+
             last = (pull_fn or _ollama_pull)(entry_id, progress)
             succeeded = True
             write(

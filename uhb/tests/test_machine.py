@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -28,7 +29,7 @@ def _wait_done(run_id: str, timeout: float = 10.0) -> dict:
     """Attend l'état final ; sous charge, un fil peut mettre plus de 2 s."""
     deadline = time.monotonic() + timeout
     state = machine.pull_status(run_id)
-    while state["state"] not in {"done", "failed"} and time.monotonic() < deadline:
+    while state["state"] not in {"done", "failed", "state_lost"} and time.monotonic() < deadline:
         time.sleep(0.02)
         state = machine.pull_status(run_id)
     return state
@@ -420,6 +421,68 @@ def test_a_read_during_a_replacement_waits_instead_of_failing(tmp_path: Path, mo
     read = getattr(machine, "_read_status", lambda path: json.loads(path.read_text(encoding="utf-8")))
 
     assert read(target)["state"] == "done", "une course de lecture ne doit pas remonter"
+
+
+def test_a_locked_progress_update_does_not_abort_the_download(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Une mise à jour d'affichage perdue ne doit pas tuer le téléchargement.
+
+    `progress()` passe par `write()` : si le fichier est tenu plus longtemps que
+    le budget, l'exception remonte DANS le pull (`_ollama_pull` appelle
+    `on_progress` sans try) et interrompt le téléchargement pour une écriture
+    d'affichage. La progression est au mieux-effort : le tick suivant réessaie,
+    seule l'écriture finale fait foi.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.05, raising=False)
+    release = threading.Event()
+
+    def pull(tag: str, progress=None) -> dict:
+        def hold() -> None:
+            handle = open(  # noqa: SIM115 - le handle doit rester ouvert
+                tmp_path / "pull-progression.json", encoding="utf-8"
+            )
+            handle.read()
+            release.wait(3.0)
+            handle.close()
+
+        threading.Thread(target=hold, daemon=True).start()
+        time.sleep(0.1)
+        progress({"completed": 1, "total": 2})
+        release.set()
+        time.sleep(0.05)
+        return {"status": "success"}
+
+    machine.start_pull("qwen2.5:7b", True, token="progression", pull_fn=pull)
+
+    assert _wait_done("progression")["state"] == "done"
+
+
+def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) -> None:
+    """Un état perdu ne laisse pas de `.tmp` orphelin derrière lui."""
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.05, raising=False)
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def refuse_later(src, dst):
+        calls["n"] += 1
+        if calls["n"] > 1:  # le premier remplacement (« starting ») passe
+            raise PermissionError(13, "remplacement refusé")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(machine.os, "replace", refuse_later)
+
+    machine.start_pull(
+        "qwen2.5:7b", True, token="restes",
+        pull_fn=lambda tag, progress=None: {"status": "success"},
+    )
+
+    assert _wait_done("restes")["state"] == "state_lost"
+    assert [path.name for path in tmp_path.glob("*.tmp")] == []
 
 
 def test_the_catalog_lives_inside_the_package_so_it_ships() -> None:
