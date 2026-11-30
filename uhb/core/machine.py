@@ -617,6 +617,10 @@ class StateWriteLost(RuntimeError):
 #: « starting » éternel et ne sait rien.
 _LOST_STATES: dict[str, dict[str, Any]] = {}
 _LOST_LOCK = threading.Lock()
+#: Vérifier « déjà en cours ? » puis écrire « starting » n'est pas atomique dans un
+#: serveur threadé : sans ce verrou, deux POST simultanés démarrent deux pulls.
+#: Il ne couvre PAS le téléchargement, qui dure des minutes.
+_PULL_START_LOCK = threading.Lock()
 
 
 def _discard(path: Path) -> None:
@@ -671,6 +675,35 @@ def _record_lost(
 ACTIVE_PULL_WINDOW = 600.0
 
 
+def _write_status_file(status_file: Path, payload: dict[str, Any]) -> None:
+    """Écrit l'état, en attendant un lecteur qui tient le fichier.
+
+    L'écriture reste atomique (tmp + ``os.replace``). Sur Windows, ``os.replace``
+    échoue avec WinError 5 tant qu'un autre handle lit la cible : un lecteur qui
+    interroge l'état toutes les 20 ms suffisait à transformer un succès en
+    « échec ». On réessaie donc jusqu'à ``STATE_WRITE_BUDGET``, attente croissante,
+    puis on lève : l'appelant doit alors dire « état perdu », pas « téléchargement
+    échoué ».
+    """
+
+    temporary = status_file.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    deadline = time.monotonic() + STATE_WRITE_BUDGET
+    delay = STATE_WRITE_FIRST_DELAY
+    while True:
+        try:
+            os.replace(temporary, status_file)
+            return
+        except PermissionError as exc:
+            if time.monotonic() >= deadline:
+                _discard(temporary)
+                raise StateWriteLost(
+                    f"{status_file.name} est tenu par un autre lecteur : {exc}"
+                ) from exc
+            time.sleep(delay)
+            delay = min(delay * 2, STATE_WRITE_MAX_DELAY)
+
+
 def _active_pull(directory: Path, entry_id: str) -> str | None:
     """Le run_id d'un pull DÉJÀ EN COURS pour cette entrée, s'il y en a un.
 
@@ -712,55 +745,35 @@ def start_pull(
 
     directory = status_directory(status_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    running = _active_pull(directory, entry_id)
-    if running is not None:
-        raise MachineError(f"téléchargement déjà en cours : {running}", status=409)
-    # Un identifiant à la seconde collisionne : deux clics, ou deux pulls successifs
-    # dans la même seconde, écrasaient le même fichier d'état. Nanosecondes + 3 octets
-    # aléatoires, et tout reste dans la liste blanche des noms de fichier.
-    run_id = _sanitise_run_id(
-        token
-        or f"{time.time_ns()}-{entry_id.replace(':', '-').replace('/', '-')}"
-        f"-{os.urandom(3).hex()}"
-    )
-    status_file = directory / f"pull-{run_id}.json"
+    # Vérifier puis réserver n'est pas atomique : deux POST simultanés peuvent passer
+    # la vérification avant que le premier ait écrit « starting ». Le verrou couvre la
+    # vérification ET la création de l'état ; le téléchargement, lui, reste dehors.
+    with _PULL_START_LOCK:
+        running = _active_pull(directory, entry_id)
+        if running is not None:
+            raise MachineError(f"téléchargement déjà en cours : {running}", status=409)
+        # Un identifiant à la seconde collisionne : deux clics, ou deux pulls successifs
+        # dans la même seconde, écrasaient le même fichier d'état. Nanosecondes + 3 octets
+        # aléatoires, et tout reste dans la liste blanche des noms de fichier.
+        run_id = _sanitise_run_id(
+            token
+            or f"{time.time_ns()}-{entry_id.replace(':', '-').replace('/', '-')}"
+            f"-{os.urandom(3).hex()}"
+        )
+        status_file = directory / f"pull-{run_id}.json"
+        _write_status_file(
+            status_file,
+            {
+                "id": run_id,
+                "entry_id": entry_id,
+                "mode": mode,
+                "state": "starting",
+                "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            },
+        )
 
     def write(payload: dict[str, Any]) -> None:
-        """Écrit l'état, en attendant un lecteur qui tient le fichier.
-
-        L'écriture reste atomique (tmp + ``os.replace``). Sur Windows, ``os.replace``
-        échoue avec WinError 5 tant qu'un autre handle lit la cible : un lecteur qui
-        interroge l'état toutes les 20 ms suffisait à transformer un succès en
-        « échec ». On réessaie donc jusqu'à ``STATE_WRITE_BUDGET``, attente
-        croissante, puis on lève : l'appelant doit alors dire « état perdu », pas
-        « téléchargement échoué ».
-        """
-        temporary = status_file.with_suffix(".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        deadline = time.monotonic() + STATE_WRITE_BUDGET
-        delay = STATE_WRITE_FIRST_DELAY
-        while True:
-            try:
-                os.replace(temporary, status_file)
-                return
-            except PermissionError as exc:
-                if time.monotonic() >= deadline:
-                    _discard(temporary)
-                    raise StateWriteLost(
-                        f"{status_file.name} est tenu par un autre lecteur : {exc}"
-                    ) from exc
-                time.sleep(delay)
-                delay = min(delay * 2, STATE_WRITE_MAX_DELAY)
-
-    write(
-        {
-            "id": run_id,
-            "entry_id": entry_id,
-            "mode": mode,
-            "state": "starting",
-            "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }
-    )
+        _write_status_file(status_file, payload)
 
     def worker() -> None:
         succeeded = False

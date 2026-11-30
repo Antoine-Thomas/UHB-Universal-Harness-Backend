@@ -588,6 +588,54 @@ def test_a_second_pull_of_the_same_entry_is_refused_with_the_running_id(
     assert first["id"] in json.dumps(second, ensure_ascii=False), second
 
 
+def test_two_simultaneous_posts_cannot_both_start_the_same_model(
+    server, monkeypatch,
+) -> None:
+    """Deux POST au même instant : un seul démarre, l'autre reçoit 409.
+
+    Le serveur est un `ThreadingHTTPServer` : sans verrou, `_active_pull` peut rendre
+    None aux DEUX fils avant que le premier ait écrit « starting », et deux
+    téléchargements partent pour la même entrée.
+
+    Le sommeil est injecté dans cette fenêtre précise (entre la vérification et
+    l'écriture de l'état) pour rendre la course reproductible : il ne change aucune
+    décision, il élargit un intervalle qui existe déjà.
+    """
+    release = threading.Event()
+
+    def slow_pull(tag: str, progress=None) -> dict:
+        release.wait(5.0)
+        return {"status": "success"}
+
+    real_sanitise = machine._sanitise_run_id
+
+    def slow_sanitise(raw: str) -> str:
+        time.sleep(0.15)
+        return real_sanitise(raw)
+
+    monkeypatch.setattr(machine, "_ollama_pull", slow_pull)
+    monkeypatch.setattr(machine, "_sanitise_run_id", slow_sanitise)
+
+    results: list[tuple[int, dict]] = []
+    barrier = threading.Barrier(2)
+
+    def fire() -> None:
+        barrier.wait()
+        results.append(
+            _call(server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True})
+        )
+
+    threads = [threading.Thread(target=fire) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    release.set()
+
+    codes = sorted(status for status, _ in results)
+    assert codes == [202, 409], (codes, results)
+
+
 def test_an_old_state_file_does_not_block_a_new_pull(server, tmp_path: Path, monkeypatch) -> None:
     """Un « downloading » d'hier n'est pas un pull en cours."""
     state = tmp_path / "state"
