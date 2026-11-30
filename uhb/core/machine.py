@@ -18,6 +18,7 @@ warning instead of being presented as safe.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import platform
@@ -27,8 +28,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -406,33 +406,81 @@ def scan(
 OLLAMA_URL = os.environ.get("UHB_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 
 
+#: Connexion : court. Un Ollama éteint doit se voir vite, pas faire attendre le CLI.
+PULL_CONNECT_TIMEOUT = 10.0
+#: Silence toléré ENTRE DEUX LIGNES du flux. Une vérification de fichier peut durer
+#: des minutes sans rien envoyer (17 Go à relire) : ce n'est pas une panne, et le
+#: téléchargement, lui, continue côté Ollama.
+PULL_READ_TIMEOUT = 300.0
+
+
 def _ollama_pull(
     tag: str, on_progress: Callable[[dict[str, Any]], None] | None = None
 ) -> dict[str, Any]:
-    """Ask Ollama to pull a model, streaming its NDJSON progress."""
-    request = urllib.request.Request(
-        f"{OLLAMA_URL}/api/pull",
-        data=json.dumps({"model": tag, "stream": True}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+    """Ask Ollama to pull a model, streaming its NDJSON progress.
+
+    Deux délais distincts, parce que les confondre ment : le premier juge la
+    connectabilité, le second la patience. Mesuré le 30/11 : avec un seul
+    `urlopen(timeout=…)`, un flux muet 2 s après la première ligne rendait
+    « Ollama injoignable » (502) alors que la progression était reçue et que le
+    téléchargement continuait — un 502 dit « relance le pull », ce qui est faux ici.
+    """
+    parts = urllib.parse.urlsplit(OLLAMA_URL)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = (parts.path.rstrip("/") or "") + "/api/pull"
+    connection = http.client.HTTPConnection(host, port, timeout=PULL_CONNECT_TIMEOUT)
     last: dict[str, Any] = {}
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            for raw in response:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
-                try:
-                    last = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if on_progress:
-                    on_progress(last)
-    except (urllib.error.URLError, OSError) as exc:
+        try:
+            connection.connect()
+        except TimeoutError as exc:
+            raise MachineError(
+                f"Ollama injoignable sur {OLLAMA_URL} : connexion sans réponse après "
+                f"{PULL_CONNECT_TIMEOUT:g} s",
+                status=502,
+            ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise MachineError(
+                f"Ollama injoignable sur {OLLAMA_URL} : {exc}", status=502
+            ) from exc
+        # À partir d'ici la connectivité est prouvée : seule la patience compte.
+        if connection.sock is not None:
+            connection.sock.settimeout(PULL_READ_TIMEOUT)
+        connection.request(
+            "POST",
+            path,
+            body=json.dumps({"model": tag, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        if response.status >= 400:
+            raise MachineError(
+                f"Ollama a répondu {response.status} au pull de {tag}", status=502
+            )
+        for raw in response:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                last = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if on_progress:
+                on_progress(last)
+    except TimeoutError as exc:
+        raise MachineError(
+            f"Ollama n'a rien envoyé pendant {PULL_READ_TIMEOUT:g} s : le suivi de "
+            "l'état est perdu, le téléchargement peut continuer côté Ollama. "
+            "Relancer le suivi, pas le pull.",
+            status=504,
+        ) from exc
+    except (OSError, http.client.HTTPException) as exc:
         raise MachineError(
             f"Ollama injoignable sur {OLLAMA_URL} : {exc}", status=502
         ) from exc
+    finally:
+        connection.close()
     return last
 
 

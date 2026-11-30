@@ -13,12 +13,14 @@ Ce que ces tests prouvent, et rien de plus :
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -527,6 +529,87 @@ def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) ->
 
     assert _wait_done("restes")["state"] == "state_lost"
     assert [path.name for path in tmp_path.glob("*.tmp")] == []
+
+
+class _FakeOllama(BaseHTTPRequestHandler):
+    """Un Ollama qui envoie une ligne, se tait, puis termine."""
+
+    silence = 2.0
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.end_headers()
+        self.wfile.write(b'{"status":"pulling"}\n')
+        self.wfile.flush()
+        time.sleep(self.silence)
+        self.wfile.write(b'{"status":"success"}\n')
+        self.wfile.flush()
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def fake_ollama(silence: float):
+    handler = type("Handler", (_FakeOllama,), {"silence": silence})
+    httpd = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_silent_stream_names_the_inactivity_not_an_unreachable_host(monkeypatch) -> None:
+    """Un flux muet n'est pas un Ollama injoignable.
+
+    Mesuré le 30/11 : `urlopen(timeout=60)` vaut ENTRE DEUX LIGNES. Avec une lecture
+    ramenée à 1 s, un serveur qui se tait 2 s après la première ligne produit
+    `MachineError 502 « Ollama injoignable … timed out »`, alors que la progression
+    était déjà reçue et que le téléchargement continuait côté Ollama. Un 502 dit
+    « relance le pull » ; ici il faut dire « le suivi est perdu ».
+    """
+    with fake_ollama(silence=2.0) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", url)
+        monkeypatch.setattr(machine, "PULL_READ_TIMEOUT", 1.0, raising=False)
+        monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 5.0, raising=False)
+
+        with pytest.raises(machine.MachineError) as caught:
+            machine._ollama_pull("gros-modele")
+
+    assert caught.value.status == 504, caught.value.status
+    assert "n'a rien envoyé" in str(caught.value)
+    assert "injoignable" not in str(caught.value)
+
+
+def test_a_stream_that_resumes_inside_the_budget_completes(monkeypatch) -> None:
+    """Le silence toléré ne doit pas casser un pull qui reprend à temps."""
+    with fake_ollama(silence=0.3) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", url)
+        monkeypatch.setattr(machine, "PULL_READ_TIMEOUT", 10.0, raising=False)
+        monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 5.0, raising=False)
+
+        seen: list[dict] = []
+        last = machine._ollama_pull("gros-modele", seen.append)
+
+    assert last["status"] == "success"
+    assert [item["status"] for item in seen] == ["pulling", "success"]
+
+
+def test_an_unreachable_ollama_stays_a_502(monkeypatch) -> None:
+    """Connexion refusée reste « injoignable » : c'est bien un 502."""
+    monkeypatch.setattr(machine, "OLLAMA_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 1.0, raising=False)
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("gros-modele")
+
+    assert caught.value.status == 502
+    assert "injoignable" in str(caught.value)
 
 
 @pytest.mark.parametrize(
