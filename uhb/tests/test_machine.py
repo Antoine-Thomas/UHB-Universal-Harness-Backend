@@ -763,7 +763,7 @@ def test_a_non_http_scheme_is_refused_by_name(monkeypatch) -> None:
 
 def test_a_proxy_environment_is_refused_with_its_reason(monkeypatch) -> None:
     """`urlopen` lisait HTTP_PROXY ; `http.client` non. Le dire, pas l'ignorer."""
-    monkeypatch.setattr(machine, "OLLAMA_URL", "http://127.0.0.1:11434")
+    monkeypatch.setattr(machine, "OLLAMA_URL", "http://ollama.example:11434")
     monkeypatch.setattr(
         machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
     )
@@ -777,16 +777,56 @@ def test_a_proxy_environment_is_refused_with_its_reason(monkeypatch) -> None:
 
 
 def test_a_host_exempted_from_the_proxy_is_still_pulled(monkeypatch) -> None:
-    """NO_PROXY couvre l'hôte : le pull passe, sans tunnel."""
+    """NO_PROXY couvre l'hôte distant : le pull passe, sans tunnel."""
     monkeypatch.setattr(
         machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
     )
     monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda host: True)
     with fake_ollama(silence=0.01) as url:
-        monkeypatch.setattr(machine, "OLLAMA_URL", url)
+        monkeypatch.setattr(machine, "OLLAMA_URL", url.replace("127.0.0.1", "localhost"))
         last = machine._ollama_pull("modele")
 
     assert last["status"] == "success"
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_a_loopback_host_never_goes_through_a_proxy(monkeypatch, host: str) -> None:
+    """Un Ollama local derrière le proxy d'entreprise n'a aucun sens.
+
+    Mesuré sur ce poste : `proxy_bypass("127.0.0.1")` rend False. Refuser le pull
+    dans ce cas casserait le cas d'usage normal (Ollama sur la boucle locale) sur
+    tout poste où `HTTP_PROXY` est défini.
+    """
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda name: False)
+    with fake_ollama(silence=0.01) as url:
+        port = url.rsplit(":", 1)[1]
+        monkeypatch.setattr(machine, "OLLAMA_URL", f"http://{host}:{port}")
+        last = machine._ollama_pull("modele")
+
+    assert last["status"] == "success"
+
+
+def test_an_ipv6_loopback_host_is_not_sent_through_a_proxy(monkeypatch) -> None:
+    """`::1` est de la boucle locale : le proxy ne s'y applique pas non plus.
+
+    Le serveur factice n'écoute qu'en IPv4, donc la connexion échoue — mais elle doit
+    échouer en « injoignable » (502), jamais en « passerait par le proxy » (503).
+    """
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda name: False)
+    monkeypatch.setattr(machine, "OLLAMA_URL", "http://[::1]:1")
+    monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 2.0, raising=False)
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("modele")
+
+    assert caught.value.status == 502, caught.value
+    assert "proxy" not in str(caught.value)
 
 
 def test_a_silent_stream_names_the_inactivity_not_an_unreachable_host(monkeypatch) -> None:

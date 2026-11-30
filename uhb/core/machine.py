@@ -434,13 +434,24 @@ def _ollama_endpoint(url: str) -> tuple[str, str, int, str]:
     return parts.scheme, host, port, path
 
 
+#: Boucle locale : on s'y connecte DIRECTEMENT, même quand `HTTP_PROXY` est posé.
+#: Mesuré sur ce poste : `proxy_bypass("127.0.0.1")` rend False, donc un poste
+#: d'entreprise refuserait son propre Ollama — le cas d'usage normal.
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
 def _proxy_for(host: str) -> str | None:
-    """Le proxy qui s'appliquerait à cet hôte, ou None.
+    """Le proxy qui s'appliquerait à cet hôte DISTANT, ou None.
 
     `urlopen` lisait `HTTP_PROXY`/`NO_PROXY` ; `http.client` ne lit rien. On ne
-    laisse pas ce changement passer en silence : si un proxy s'applique, le pull est
-    refusé avec sa raison plutôt que de contourner la configuration de l'opérateur.
+    laisse pas ce changement passer en silence : si un proxy s'applique à un hôte
+    distant, le pull est refusé avec sa raison plutôt que de contourner la
+    configuration de l'opérateur. La boucle locale, elle, n'est jamais concernée :
+    un Ollama local derrière un proxy d'entreprise n'a pas de sens.
     """
+    name = (host or "").lower().strip("[]")
+    if name in LOCAL_HOSTS or name.startswith("127."):
+        return None
     proxies = urllib.request.getproxies()
     if not proxies or urllib.request.proxy_bypass(host):
         return None
