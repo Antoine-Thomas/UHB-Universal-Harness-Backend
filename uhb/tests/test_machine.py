@@ -1,0 +1,535 @@
+"""G19 — la machine est mesurée, le catalogue est une politique, l'accord est un clic.
+
+Ce que ces tests prouvent, et rien de plus :
+
+* le profil ne devine rien (``unknown`` nomme ce qui manque) ;
+* ``recommend`` est une fonction pure : quatre profils, quatre réponses différentes,
+  et jamais une entrée qui ne tient pas ;
+* le MoE déchargé en RAM est proposé **avec** son avertissement et **jamais**
+  coché d'avance ;
+* aucun téléchargement ne part sans ``accept: true`` (compteur d'appels à zéro) ;
+* les routes ``/machine/*`` et ``/models/*`` passent par le vrai serveur.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from uhb.core import machine
+
+
+def _wait_done(run_id: str, timeout: float = 10.0) -> dict:
+    """Attend l'état final ; sous charge, un fil peut mettre plus de 2 s."""
+    deadline = time.monotonic() + timeout
+    state = machine.pull_status(run_id)
+    while state["state"] not in {"done", "failed", "state_lost"} and time.monotonic() < deadline:
+        time.sleep(0.02)
+        state = machine.pull_status(run_id)
+    return state
+
+
+def profile(
+    vram: float | None = 8.0,
+    ram_free: float | None = 46.0,
+    ram_total: float | None = 64.0,
+) -> dict:
+    gpu = (
+        None
+        if vram is None
+        else {
+            "vendor": "nvidia",
+            "name": "RTX 3070 Ti",
+            "vram_total_gb": 8.0,
+            "vram_free_gb": vram,
+            "source": "test",
+        }
+    )
+    return {
+        "os": "Windows",
+        "arch": "AMD64",
+        "python": "3.10.0",
+        "cpu": {"model": "test", "cores": 16},
+        "ram": {"total_gb": ram_total, "free_gb": ram_free, "source": "test"},
+        "disk": {"home_free_gb": 800.0},
+        "gpu": gpu,
+        "unknown": [] if gpu else ["gpu"],
+    }
+
+
+CATALOG = machine.load_catalog()
+
+
+# --- le catalogue ---------------------------------------------------------- #
+
+
+def test_the_catalog_refuses_an_incomplete_entry(tmp_path: Path) -> None:
+    broken = tmp_path / "catalog.json"
+    broken.write_text(
+        json.dumps({"version": "0", "entries": [{"id": "x", "engine": "ollama"}]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(machine.MachineError, match="entrée incomplète"):
+        machine.load_catalog(broken)
+
+
+def test_inkling_is_present_but_not_presented_as_safe() -> None:
+    entry = next(e for e in CATALOG["entries"] if e["id"].startswith("inkling-2-mini"))
+
+    assert entry["file_gb"] == 18.0
+    assert entry["needs"]["vram_gb"] == 19.3
+    assert entry["moe"] is True and entry["offloadable"] is True
+    assert entry["verified"] is False, "aucun hash publié, aucune mesure locale"
+    assert entry["license"] == "Apache-2.0"
+    assert "ne tient pas en 8 Go" in entry["notes"]
+
+
+# --- recommandation -------------------------------------------------------- #
+
+
+def test_eight_gigabytes_gets_the_biggest_that_really_fits() -> None:
+    verdict = machine.recommend(profile(8.0, 46.0), CATALOG)
+
+    assert verdict["entry"]["id"] == "qwen2.5:7b"
+    assert verdict["entry"]["mode"] == "vram"
+    assert verdict["entry"]["default_checked"] is True
+    inkling = next(a for a in verdict["alternatives"] if a["id"].startswith("inkling"))
+    assert inkling["mode"] == "offload"
+    assert inkling["default_checked"] is False
+    assert "ne tient pas en 8 Go de VRAM" in inkling["warning"]
+
+
+def test_four_gigabytes_descends_instead_of_pretending() -> None:
+    verdict = machine.recommend(profile(4.0, 46.0), CATALOG)
+
+    assert verdict["entry"]["id"] == "lfm3"
+    assert verdict["entry"]["needs"]["vram_gb"] <= 4.0
+
+
+def test_twenty_four_gigabytes_reaches_the_mini() -> None:
+    verdict = machine.recommend(profile(24.0, 200.0), CATALOG)
+
+    assert verdict["entry"]["id"].startswith("inkling-2-mini")
+    assert verdict["entry"]["mode"] == "vram"
+    assert verdict["entry"]["verified"] is False
+
+
+def test_a_small_machine_cannot_offload_the_mini() -> None:
+    """8 Go de VRAM + 8 Go de RAM ne couvrent pas 19,3 + 0,8 : refus, pas espoir."""
+    verdict = machine.recommend(profile(8.0, 8.0, 16.0), CATALOG)
+
+    assert verdict["entry"]["id"] == "qwen2.5:7b"
+    assert verdict["alternatives"] == []
+
+
+def test_a_dense_model_is_never_offloaded() -> None:
+    """Le déchargement RAM ne se justifie que pour des experts : pas pour qwen3.5."""
+    verdict = machine.recommend(profile(4.0, 400.0), CATALOG)
+
+    assert verdict["entry"]["id"] == "lfm3"
+    assert all(a["id"] != "qwen3.5:9b" for a in verdict["alternatives"])
+
+
+def test_an_unmeasured_gpu_gets_the_prudent_tier() -> None:
+    verdict = machine.recommend(profile(None), CATALOG)
+
+    assert verdict["entry"]["mode"] == "cpu"
+    assert verdict["entry"]["needs"]["vram_gb"] <= machine.CPU_ONLY_MAX_GB
+    assert any("VRAM non mesurée" in reason for reason in verdict["reasons"])
+
+
+def test_recommend_is_pure() -> None:
+    measured = profile(8.0, 46.0)
+
+    first = machine.recommend(measured, CATALOG)
+    second = machine.recommend(measured, CATALOG)
+
+    assert first == second
+
+
+# --- profil mesuré --------------------------------------------------------- #
+
+
+def test_a_missing_probe_becomes_unknown_not_a_number(monkeypatch) -> None:
+    monkeypatch.setattr(machine, "measure_gpu", lambda: None)
+    monkeypatch.setattr(
+        machine, "_ram", lambda: {"total_gb": None, "free_gb": None, "source": None}
+    )
+
+    measured = machine.measure_profile()
+
+    assert measured["gpu"] is None
+    assert "gpu" in measured["unknown"]
+    assert "ram_free_gb" in measured["unknown"]
+
+
+def test_the_real_profile_measures_something_here() -> None:
+    measured = machine.measure_profile()
+
+    assert measured["os"] in {"Windows", "Linux", "Darwin"}
+    assert measured["cpu"]["cores"] and measured["cpu"]["cores"] > 0
+    # La VRAM est lue par nvidia-smi sur ce poste ; ailleurs elle reste inconnue,
+    # et c'est `unknown` qui le dit.
+    assert measured["gpu"] is None or measured["gpu"]["source"]
+
+
+# --- la porte d'accord ----------------------------------------------------- #
+
+
+def test_no_accept_means_no_download(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    calls: list[str] = []
+    monkeypatch.setattr(
+        machine, "_ollama_pull", lambda tag, progress=None: calls.append(tag) or {}
+    )
+
+    with pytest.raises(machine.MachineError) as refusal:
+        machine.start_pull(
+            "qwen2.5:7b", accept=False, profile=profile(8.0), catalog=CATALOG
+        )
+
+    assert refusal.value.status == 403
+    assert "accord explicite" in str(refusal.value)
+    assert calls == [], "aucun appel à Ollama sans accord"
+    assert list(tmp_path.glob("pull-*.json")) == [], "aucun fichier de suivi non plus"
+
+
+def test_accepting_starts_one_pull_and_records_it(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    seen: list[str] = []
+
+    def fake_pull(tag: str, progress=None):
+        seen.append(tag)
+        if progress:
+            progress({"status": "pulling manifest"})
+        return {"status": "success"}
+
+    monkeypatch.setattr(machine, "_ollama_pull", fake_pull)
+
+    started = machine.start_pull(
+        "qwen2.5:7b", accept=True, profile=profile(8.0), catalog=CATALOG
+    )
+    assert started["started"] is True
+    assert started["mode"] == "vram"
+
+    final = _wait_done(started["id"])
+
+    assert seen == ["qwen2.5:7b"]
+    assert final["state"] == "done", final
+
+
+def test_a_model_that_does_not_fit_is_refused_even_with_accept() -> None:
+    entry = next(e for e in CATALOG["entries"] if e["id"].startswith("inkling-2-mini"))
+
+    with pytest.raises(machine.MachineError) as refusal:
+        machine.authorise_pull(entry, profile(8.0, 8.0, 16.0), accept=True)
+
+    assert refusal.value.status == 409
+    assert "19.3 Go" in str(refusal.value)
+
+
+def test_the_offload_mode_is_named_when_it_is_the_one_used() -> None:
+    entry = next(e for e in CATALOG["entries"] if e["id"].startswith("inkling-2-mini"))
+
+    assert (
+        machine.authorise_pull(entry, profile(8.0, 46.0, 64.0), accept=True)
+        == "offload"
+    )
+
+
+# --- les routes réelles ---------------------------------------------------- #
+
+
+@pytest.fixture()
+def server(monkeypatch, tmp_path: Path):
+    from uhb.entrypoints import server as server_module
+
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    httpd = server_module.make_server(0, "127.0.0.1")
+    threading.Thread(
+        target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True
+    ).start()
+    try:
+        yield httpd.server_address[1]
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _call(port: int, method: str, path: str, payload=None):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    body = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json"} if body else {}
+    conn.request(method, path, body=body, headers=headers)
+    response = conn.getresponse()
+    data = json.loads(response.read().decode() or "null")
+    conn.close()
+    return response.status, data
+
+
+def test_the_catalog_is_readable_through_the_api(server) -> None:
+    status, data = _call(server, "GET", "/models/catalog")
+
+    assert status == 200
+    assert data["version"] == "1"
+
+
+def test_the_profile_route_answers_with_the_measured_shape(server) -> None:
+    status, data = _call(server, "GET", "/machine/profile")
+
+    assert status == 200
+    assert data["gpu"]["vram_free_gb"] == 8.0
+    assert "unknown" in data
+
+
+def test_the_scan_route_recommends_and_counts_nothing(server, tmp_path: Path) -> None:
+    status, data = _call(server, "POST", "/machine/scan", {})
+
+    assert status == 200
+    assert data["entry"]["id"] == "qwen2.5:7b"
+    assert list(tmp_path.glob("pull-*.json")) == [], "un scan ne télécharge rien"
+
+
+def test_the_pull_route_refuses_without_accept(server) -> None:
+    status, data = _call(server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b"})
+
+    assert status == 403
+    assert "accord explicite" in data["error"]["message"]
+
+
+def test_the_pull_route_starts_with_accept(server, monkeypatch, tmp_path: Path) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(
+        machine,
+        "_ollama_pull",
+        lambda tag, progress=None: seen.append(tag) or {"status": "success"},
+    )
+
+    status, data = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+
+    assert status == 202
+    assert data["started"] is True
+    assert _wait_done(data["id"])["state"] == "done"
+    assert seen == ["qwen2.5:7b"]
+    follow_status, follow = _call(server, "GET", data["status_url"])
+    assert follow_status == 200 and follow["state"] == "done"
+
+
+def test_a_refused_replacement_does_not_lose_the_final_state(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Un refus passager du remplacement ne doit pas perdre un succès.
+
+    Mesuré le 29/11 sous Windows : `os.replace` échoue avec WinError 5 tant qu'un
+    autre handle lit la cible ; le worker publiait `failed` alors que le
+    téléchargement avait réussi.
+
+    Le refus est SIMULE, pas provoqué par un vrai handle : sous POSIX `rename()`
+    réussit sur un fichier ouvert, donc un test à vrai handle passe là-bas même
+    SANS le correctif et ne prouve rien. Le même scénario (trois refus, puis
+    succès) est ici éprouvé sur les trois OS.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 2.0, raising=False)
+    real_replace = os.replace
+    refusals = {"left": 0}
+
+    def refuse_three_times(src, dst):
+        if refusals["left"] > 0:
+            refusals["left"] -= 1
+            raise PermissionError(13, "la cible est tenue par un lecteur")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(machine.os, "replace", refuse_three_times)
+
+    def pull(tag: str, progress=None) -> dict:
+        refusals["left"] = 3  # l'écriture finale sera refusée trois fois
+        return {"status": "success"}
+
+    machine.start_pull("qwen2.5:7b", True, token="lecteur", pull_fn=pull)
+
+    assert _wait_done("lecteur")["state"] == "done"
+
+
+def test_a_file_that_stays_locked_names_a_lost_state_not_a_failed_download(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Écriture impossible = état perdu, pas « téléchargement échoué ».
+
+    Le pull a réussi ; c'est l'état qui n'a pas pu être écrit. Nommer l'échec du
+    pull ferait relancer un téléchargement d'un modèle déjà présent, et la cause
+    (un verrou sur un fichier) disparaîtrait derrière un faux diagnostic.
+
+    Refus simulé (voir le test précédent) : sous POSIX un handle ouvert ne bloque
+    pas `os.replace`, donc un verrou « réel » n'y produirait jamais cet état.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.1, raising=False)
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def refuse_after_start(src, dst):
+        calls["n"] += 1
+        if calls["n"] > 1:  # le premier remplacement (« starting ») passe
+            raise PermissionError(13, "la cible est tenue par un lecteur")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(machine.os, "replace", refuse_after_start)
+
+    machine.start_pull(
+        "qwen2.5:7b", True, token="verrou",
+        pull_fn=lambda tag, progress=None: {"status": "success"},
+    )
+
+    state = _wait_done("verrou")
+
+    assert state["state"] == "state_lost", state
+    assert "état" in state["error"] and "a réussi" in state["error"], state["error"]
+
+
+def test_a_read_during_a_replacement_waits_instead_of_failing(tmp_path: Path, monkeypatch) -> None:
+    """Une lecture qui tombe pendant le remplacement attend, elle n'échoue pas.
+
+    Mesuré le 29/11 sur la suite UHB : `test_the_pull_route_starts_with_accept` a
+    échoué en `PermissionError: [Errno 13]` sur `read_text`, pendant qu'un worker
+    remplaçait le fichier d'état. Le fichier n'avait pas disparu : il changeait.
+    """
+    target = tmp_path / "pull-course.json"
+    target.write_text('{"state": "done"}', encoding="utf-8")
+    original = Path.read_text
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        if self == target and calls["n"] == 0:
+            calls["n"] += 1
+            raise PermissionError(13, "en cours de remplacement")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", flaky)
+    read = getattr(machine, "_read_status", lambda path: json.loads(path.read_text(encoding="utf-8")))
+
+    assert read(target)["state"] == "done", "une course de lecture ne doit pas remonter"
+
+
+def test_a_locked_progress_update_does_not_abort_the_download(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Une mise à jour d'affichage perdue ne doit pas tuer le téléchargement.
+
+    `progress()` passe par `write()` : si l'écriture échoue, l'exception remonte
+    DANS le pull (`_ollama_pull` appelle `on_progress` sans try) et interrompt le
+    téléchargement pour une simple écriture d'affichage. La progression est au
+    mieux-effort : seule l'écriture finale fait foi.
+
+    Refus simulé pendant les seules écritures de progression, succès pour l'état
+    final : le scénario tient sur les trois OS, là où un handle réel ne bloque
+    que sous Windows.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.05, raising=False)
+    real_replace = os.replace
+    refusing = {"on": False}
+
+    def refuse_while_on(src, dst):
+        if refusing["on"]:
+            raise PermissionError(13, "la cible est tenue par un lecteur")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(machine.os, "replace", refuse_while_on)
+
+    def pull(tag: str, progress=None) -> dict:
+        refusing["on"] = True  # l'écriture de progression est refusée…
+        progress({"completed": 1, "total": 2})
+        refusing["on"] = False  # …l'état final, lui, passe
+        return {"status": "success"}
+
+    machine.start_pull("qwen2.5:7b", True, token="progression", pull_fn=pull)
+
+    assert _wait_done("progression")["state"] == "done"
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason=(
+        "un handle ouvert ne bloque `os.replace` que sous Windows : c'est le "
+        "mécanisme réel du défaut, et `rename()` réussit sur un fichier ouvert "
+        "sous POSIX. Ce test ne prouve rien ailleurs, il est donc sauté là-bas "
+        "plutôt que compté vert."
+    ),
+)
+def test_windows_a_real_open_handle_still_lets_the_final_state_land(
+    tmp_path: Path, monkeypatch,
+) -> None:
+    """Le mécanisme réel, sans simulation : un handle Windows bloque le remplacement.
+
+    Les autres tests simulent le refus pour être portables ; celui-ci tient
+    réellement le fichier ouvert, comme le panneau le fait en interrogeant l'état
+    toutes les 20 ms. Il resterait vrai même si la simulation changeait de forme.
+    """
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 2.0, raising=False)
+    release = threading.Event()
+
+    def pull(tag: str, progress=None) -> dict:
+        def hold() -> None:
+            handle = open(  # noqa: SIM115 - le handle doit rester ouvert
+                tmp_path / "pull-handle.json", encoding="utf-8"
+            )
+            handle.read()
+            release.wait(3.0)
+            handle.close()
+
+        threading.Thread(target=hold, daemon=True).start()
+        time.sleep(0.15)  # le lecteur a le temps d'ouvrir le fichier
+        threading.Timer(0.3, release.set).start()
+        return {"status": "success"}
+
+    machine.start_pull("qwen2.5:7b", True, token="handle", pull_fn=pull)
+
+    assert _wait_done("handle")["state"] == "done"
+
+
+def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) -> None:
+    """Un état perdu ne laisse pas de `.tmp` orphelin derrière lui."""
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
+    monkeypatch.setattr(machine, "measure_profile", lambda: profile(8.0, 46.0))
+    monkeypatch.setattr(machine, "STATE_WRITE_BUDGET", 0.05, raising=False)
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def refuse_later(src, dst):
+        calls["n"] += 1
+        if calls["n"] > 1:  # le premier remplacement (« starting ») passe
+            raise PermissionError(13, "remplacement refusé")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(machine.os, "replace", refuse_later)
+
+    machine.start_pull(
+        "qwen2.5:7b", True, token="restes",
+        pull_fn=lambda tag, progress=None: {"status": "success"},
+    )
+
+    assert _wait_done("restes")["state"] == "state_lost"
+    assert [path.name for path in tmp_path.glob("*.tmp")] == []
+
+
+def test_the_catalog_lives_inside_the_package_so_it_ships() -> None:
+    """Une politique absente du wheel, c'est un produit qui démarre sans catalogue."""
+    assert machine.CATALOG_PATH.is_file()
+    assert machine.CATALOG_PATH.parent == Path(machine.__file__).parent
