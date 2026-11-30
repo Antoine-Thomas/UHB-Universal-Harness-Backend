@@ -10,10 +10,9 @@ that refuses before it touches a file, and a compiled wiki that remembers.
 Harness Maxxing, OpenClaw, Hermes Agent or your own CLI plug into it — and stop
 caring which vendor's model their harness was written against.
 
-Status: **0.1.2** — wiki, modes, router and write gate are in service; this
-release adds the CLI, the panel, the embedded manual and the packaging. Every
-number below was measured on the reference machine and is reproducible with the
-command next to it.
+Status: **0.3.0** (`uhb.__version__`, which `pyproject.toml` reads) — wiki, modes,
+router and write gate are in service. Every number below was measured on the
+reference machine and is reproducible with the command next to it.
 
 Distribution name: `uhb-harness` on PyPI (`uhb` is taken by an unrelated
 project); the command is `uhb`.
@@ -337,20 +336,45 @@ nothing.
 
 ## Architecture
 
+```mermaid
+flowchart TB
+    subgraph Callers["Callers"]
+        UH["UH cockpit<br/>uhb toolset — read-only, no token"]
+        ANY["Any harness or CLI<br/>HTTP, OpenAI and Anthropic shapes"]
+        RUN["uhb run<br/>spawns the harness"]
+    end
+
+    subgraph UHB["UHB — the policy engine"]
+        ENTRY["entrypoints<br/>CLI · HTTP · fake claude shim"]
+        MODES["modes<br/>what a turn may read, write, and which tools exist"]
+        ROUTER["router<br/>classify → plan a tiered chain → execute with fallback"]
+        GUARD["guard<br/>checks every planned write, then writes"]
+        WIKI["wiki<br/>raw sources → compiled pages → schema + lint"]
+    end
+
+    subgraph Providers["providers — a missing key is skipped, never called"]
+        OL["Ollama · local"]
+        DS["DeepSeek"]
+        KM["Kimi"]
+        OA["OpenAI"]
+        AN["Anthropic"]
+    end
+
+    UH -->|"GET /status · GET /modes · POST /route<br/>127.0.0.1:8101"| MODES
+    ANY --> ENTRY
+    RUN --> ENTRY
+    ENTRY --> MODES
+    MODES --> ROUTER
+    ROUTER -->|"every planned write"| GUARD
+    ROUTER -->|"the model that compiles"| WIKI
+    ROUTER --> OL & DS & KM & OA & AN
 ```
-control plane (Harness Maxxing · OpenClaw · Hermes · your CLI)
-        │
-        ▼
-┌─────────────── UHB ────────────────────────────────────────────┐
-│  modes      what a turn may read, write, and which tools exist  │
-│  router     classify → plan a tiered chain → execute w/ fallback│
-│  guard      check every planned write, then write               │
-│  wiki       raw sources → compiled pages → schema + lint        │
-│  entrypoints  cli · HTTP (OpenAI + Anthropic) · fake `claude`   │
-└────────────────────────┬───────────────────────────────────────┘
-                         ▼
-   providers: DeepSeek · Kimi · OpenAI · Anthropic · local Ollama
-```
+
+Policy is the product: nothing reaches a provider or a file without passing a mode first.
+The router does not pick a model and hope — it classifies the request, plans a tiered chain,
+and records every attempt, so a failure is a report rather than a silence. The write gate
+refuses before touching the disk, which is why an over-permissive mode is a bug and not a
+preference.
 
 Fallback rules, in code and in the report: a remote provider whose key variable is
 absent is **skipped, not called**; a provider that raises is recorded and skipped
@@ -361,6 +385,44 @@ answer.
 Same lever applied to thinking models: a routed call sends
 `reasoning_effort: none` by default, because extraction is not deliberation.
 Measured on `qwen3:8b`: **0.7 s instead of 7.1 s** for a one-word reply.
+
+---
+
+## How UHB integrates with UH and Jeveration
+
+**With UH — a loopback contract, and nothing else.** UH imports nothing from this
+repository; it speaks to a running UHB over `http://127.0.0.1:8101`. When `GET /modes`
+answers within one second, UH adds one read-only toolset with three tools:
+
+| Tool | Call | What it answers |
+| --- | --- | --- |
+| `uhb_status` | `GET /status` | the running stack, summarised |
+| `uhb_modes` | `GET /modes` | every mode with the globs it may read and write |
+| `uhb_route` | `POST /route` | the plan UHB would use for a prompt |
+
+None of them spends a token, none of them writes. A UHB that is down or silent simply
+removes the toolset from the turn: the model never sees a tool that cannot answer, and
+nothing in the conversation waits on it. Remote URLs are refused before any connection —
+the contract is loopback-only by construction.
+
+The reverse direction exists too: `uhb run` and `uhb execute` spawn a harness (Hermes Agent,
+or anything that takes a prompt) and route the model *into* it, so the policy applies even
+when UH is not the caller.
+
+**With Jeveration — no code path today.** Jeveration is the visual generator of
+`hermes-home-vision`, reached through a public Hugging Face Space with a low ZeroGPU quota.
+UHB does not call it, does not know its flag (`ENABLE_JEVERATION`), and has no mode covering
+it: `grep -rl jeveration uhb/` returns no file. That is a deliberate absence, not an
+oversight to paper over — a generator that sends an image to a third party is exactly the
+kind of call a policy engine should eventually approve or refuse, and today it is outside
+the policy. Anything written here claiming otherwise would be a diagram, not a feature.
+
+Install UH first if you want the cockpit on top of this backend:
+[docs/INSTALL_POWERSHELL.md](https://github.com/Antoine-Thomas/UH-Universal-Harness/blob/main/docs/INSTALL_POWERSHELL.md)
+(every command marked verified or not run), or
+[docs/INSTALL.md](https://github.com/Antoine-Thomas/UH-Universal-Harness/blob/main/docs/INSTALL.md)
+for the short version.
+
 
 ---
 
