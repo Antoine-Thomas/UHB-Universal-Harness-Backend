@@ -13,12 +13,14 @@ Ce que ces tests prouvent, et rien de plus :
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import os
 import sys
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -527,6 +529,406 @@ def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) ->
 
     assert _wait_done("restes")["state"] == "state_lost"
     assert [path.name for path in tmp_path.glob("*.tmp")] == []
+
+
+class _FrozenClock:
+    """Une horloge figée pour `machine.time`, monotonic laissée réelle.
+
+    Sans elle, deux POST dans la même seconde ne sont pas reproductibles : le test
+    dépendrait de la chance de tomber sur le même tick.
+    """
+
+    def __init__(self, fixed: float) -> None:
+        self._fixed = fixed
+
+    def time(self) -> float:
+        return self._fixed
+
+    def time_ns(self) -> int:
+        return int(self._fixed * 1_000_000_000)
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def strftime(self, *args, **kwargs) -> str:
+        return time.strftime(*args, **kwargs)
+
+
+def test_a_second_pull_of_the_same_entry_is_refused_with_the_running_id(
+    server, monkeypatch,
+) -> None:
+    """Deux clics sur le même modèle : un seul téléchargement.
+
+    Mesuré le 30/11 : deux `start_pull` de la même entrée dans la même seconde
+    donnaient le même `run_id` et le même fichier d'état — le second écrasait le
+    suivi du premier. Un refus 409 qui NOMME le run en cours vaut mieux qu'un
+    second téléchargement silencieux.
+    """
+    release = threading.Event()
+
+    def slow_pull(tag: str, progress=None) -> dict:
+        release.wait(5.0)
+        return {"status": "success"}
+
+    monkeypatch.setattr(machine, "_ollama_pull", slow_pull)
+
+    first_status, first = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+    second_status, second = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+    release.set()
+
+    assert first_status == 202, first
+    assert second_status == 409, (second_status, second)
+    assert first["id"] in json.dumps(second, ensure_ascii=False), second
+
+
+def test_two_simultaneous_posts_cannot_both_start_the_same_model(
+    server, monkeypatch,
+) -> None:
+    """Deux POST au même instant : un seul démarre, l'autre reçoit 409.
+
+    Le serveur est un `ThreadingHTTPServer` : sans verrou, `_active_pull` peut rendre
+    None aux DEUX fils avant que le premier ait écrit « starting », et deux
+    téléchargements partent pour la même entrée.
+
+    Le sommeil est injecté dans cette fenêtre précise (entre la vérification et
+    l'écriture de l'état) pour rendre la course reproductible : il ne change aucune
+    décision, il élargit un intervalle qui existe déjà.
+    """
+    release = threading.Event()
+
+    def slow_pull(tag: str, progress=None) -> dict:
+        release.wait(5.0)
+        return {"status": "success"}
+
+    real_sanitise = machine._sanitise_run_id
+
+    def slow_sanitise(raw: str) -> str:
+        time.sleep(0.15)
+        return real_sanitise(raw)
+
+    monkeypatch.setattr(machine, "_ollama_pull", slow_pull)
+    monkeypatch.setattr(machine, "_sanitise_run_id", slow_sanitise)
+
+    results: list[tuple[int, dict]] = []
+    barrier = threading.Barrier(2)
+
+    def fire() -> None:
+        barrier.wait()
+        results.append(
+            _call(server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True})
+        )
+
+    threads = [threading.Thread(target=fire) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    release.set()
+
+    codes = sorted(status for status, _ in results)
+    assert codes == [202, 409], (codes, results)
+
+
+def test_an_old_state_file_does_not_block_a_new_pull(server, tmp_path: Path, monkeypatch) -> None:
+    """Un « downloading » d'hier n'est pas un pull en cours."""
+    state = tmp_path / "state"
+    state.mkdir()
+    old = state / "pull-1795000000-qwen2.5-7b.json"
+    old.write_text(
+        '{"id": "1795000000-qwen2.5-7b", "entry_id": "qwen2.5:7b", "state": "downloading"}',
+        encoding="utf-8",
+    )
+    stale = time.time() - 2 * 24 * 3600
+    os.utime(old, (stale, stale))
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(state))
+    monkeypatch.setattr(machine, "_ollama_pull", lambda tag, progress=None: {"status": "success"})
+
+    status, data = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+
+    assert status == 202, (status, data)
+
+
+def test_two_successive_pulls_of_the_same_entry_get_distinct_ids(server, monkeypatch) -> None:
+    """Une horloge à la seconde ne suffit pas : deux pulls complets la même seconde."""
+    monkeypatch.setattr(machine, "time", _FrozenClock(1796000000.0))
+    monkeypatch.setattr(machine, "_ollama_pull", lambda tag, progress=None: {"status": "success"})
+
+    first_status, first = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+    assert first_status == 202, first
+    _wait_done(first["id"])
+
+    second_status, second = _call(
+        server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
+    )
+
+    assert second_status == 202, second
+    assert first["id"] != second["id"], "deux pulls ne peuvent pas partager un fichier d'état"
+
+
+_SEEN: dict[str, str] = {}
+
+
+class _FakeOllama(BaseHTTPRequestHandler):
+    """Un Ollama qui envoie une ligne, se tait, puis termine."""
+
+    silence = 2.0
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.end_headers()
+        _SEEN["path"] = self.path
+        self.wfile.write(b'{"status":"pulling"}\n')
+        self.wfile.flush()
+        time.sleep(self.silence)
+        self.wfile.write(b'{"status":"success"}\n')
+        self.wfile.flush()
+
+    def log_message(self, *args) -> None:
+        pass
+
+
+@contextlib.contextmanager
+def fake_ollama(silence: float):
+    handler = type("Handler", (_FakeOllama,), {"silence": silence})
+    httpd = HTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_an_https_url_is_contacted_over_tls(monkeypatch) -> None:
+    """`https://` ne doit pas être dégradé en clair.
+
+    Mesuré le 30/11 : après le passage à `http.client`, une URL `https://127.0.0.1:…`
+    envoyait une requête EN CLAIR — le faux serveur sans TLS a répondu 200. `urlopen`
+    faisait du TLS ; `HTTPConnection` n'en fait pas.
+    """
+    used: dict = {}
+
+    class Recorder:
+        def __init__(self, host, port, timeout=None):
+            used.update({"class": "https", "host": host, "port": port})
+
+        def connect(self):
+            raise OSError("arrêt du test avant toute requête")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(machine.http.client, "HTTPSConnection", Recorder)
+    monkeypatch.setattr(machine, "OLLAMA_URL", "https://ollama.example:8443/v1")
+
+    with pytest.raises(machine.MachineError):
+        machine._ollama_pull("modele")
+
+    assert used.get("class") == "https" and used.get("port") == 8443, used
+
+
+def test_a_prefixed_url_keeps_its_path(monkeypatch) -> None:
+    """`UHB_OLLAMA_URL` avec un préfixe : le chemin d'avant doit survivre."""
+    with fake_ollama(silence=0.01) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", f"{url}/v1")
+        machine._ollama_pull("modele")
+
+    assert _SEEN.get("path") == "/v1/api/pull", _SEEN
+
+
+def test_a_non_http_scheme_is_refused_by_name(monkeypatch) -> None:
+    """Un schéma qui n'est pas http(s) est refusé, pas tenté."""
+    monkeypatch.setattr(machine, "OLLAMA_URL", "ftp://127.0.0.1:2121")
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("modele")
+
+    assert caught.value.status == 503
+    assert "http(s)" in str(caught.value)
+
+
+def test_a_proxy_environment_is_refused_with_its_reason(monkeypatch) -> None:
+    """`urlopen` lisait HTTP_PROXY ; `http.client` non. Le dire, pas l'ignorer."""
+    monkeypatch.setattr(machine, "OLLAMA_URL", "http://ollama.example:11434")
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda host: False)
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("modele")
+
+    assert caught.value.status == 503
+    assert "proxy" in str(caught.value)
+
+
+def test_a_host_exempted_from_the_proxy_is_still_pulled(monkeypatch) -> None:
+    """NO_PROXY couvre l'hôte distant : le pull passe, sans tunnel."""
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda host: True)
+    with fake_ollama(silence=0.01) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", url.replace("127.0.0.1", "localhost"))
+        last = machine._ollama_pull("modele")
+
+    assert last["status"] == "success"
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_a_loopback_host_never_goes_through_a_proxy(monkeypatch, host: str) -> None:
+    """Un Ollama local derrière le proxy d'entreprise n'a aucun sens.
+
+    Mesuré sur ce poste : `proxy_bypass("127.0.0.1")` rend False. Refuser le pull
+    dans ce cas casserait le cas d'usage normal (Ollama sur la boucle locale) sur
+    tout poste où `HTTP_PROXY` est défini.
+    """
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda name: False)
+    with fake_ollama(silence=0.01) as url:
+        port = url.rsplit(":", 1)[1]
+        monkeypatch.setattr(machine, "OLLAMA_URL", f"http://{host}:{port}")
+        last = machine._ollama_pull("modele")
+
+    assert last["status"] == "success"
+
+
+def test_an_ipv6_loopback_host_is_not_sent_through_a_proxy(monkeypatch) -> None:
+    """`::1` est de la boucle locale : le proxy ne s'y applique pas non plus.
+
+    Le serveur factice n'écoute qu'en IPv4, donc la connexion échoue — mais elle doit
+    échouer en « injoignable » (502), jamais en « passerait par le proxy » (503).
+    """
+    monkeypatch.setattr(
+        machine.urllib.request, "getproxies", lambda: {"http": "http://proxy.local:3128"}
+    )
+    monkeypatch.setattr(machine.urllib.request, "proxy_bypass", lambda name: False)
+    monkeypatch.setattr(machine, "OLLAMA_URL", "http://[::1]:1")
+    monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 2.0, raising=False)
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("modele")
+
+    assert caught.value.status == 502, caught.value
+    assert "proxy" not in str(caught.value)
+
+
+def test_a_silent_stream_names_the_inactivity_not_an_unreachable_host(monkeypatch) -> None:
+    """Un flux muet n'est pas un Ollama injoignable.
+
+    Mesuré le 30/11 : `urlopen(timeout=60)` vaut ENTRE DEUX LIGNES. Avec une lecture
+    ramenée à 1 s, un serveur qui se tait 2 s après la première ligne produit
+    `MachineError 502 « Ollama injoignable … timed out »`, alors que la progression
+    était déjà reçue et que le téléchargement continuait côté Ollama. Un 502 dit
+    « relance le pull » ; ici il faut dire « le suivi est perdu ».
+    """
+    with fake_ollama(silence=2.0) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", url)
+        monkeypatch.setattr(machine, "PULL_READ_TIMEOUT", 1.0, raising=False)
+        monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 5.0, raising=False)
+
+        with pytest.raises(machine.MachineError) as caught:
+            machine._ollama_pull("gros-modele")
+
+    assert caught.value.status == 504, caught.value.status
+    assert "n'a rien envoyé" in str(caught.value)
+    assert "injoignable" not in str(caught.value)
+
+
+def test_a_stream_that_resumes_inside_the_budget_completes(monkeypatch) -> None:
+    """Le silence toléré ne doit pas casser un pull qui reprend à temps."""
+    with fake_ollama(silence=0.3) as url:
+        monkeypatch.setattr(machine, "OLLAMA_URL", url)
+        monkeypatch.setattr(machine, "PULL_READ_TIMEOUT", 10.0, raising=False)
+        monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 5.0, raising=False)
+
+        seen: list[dict] = []
+        last = machine._ollama_pull("gros-modele", seen.append)
+
+    assert last["status"] == "success"
+    assert [item["status"] for item in seen] == ["pulling", "success"]
+
+
+def test_an_unreachable_ollama_stays_a_502(monkeypatch) -> None:
+    """Connexion refusée reste « injoignable » : c'est bien un 502."""
+    monkeypatch.setattr(machine, "OLLAMA_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(machine, "PULL_CONNECT_TIMEOUT", 1.0, raising=False)
+
+    with pytest.raises(machine.MachineError) as caught:
+        machine._ollama_pull("gros-modele")
+
+    assert caught.value.status == 502
+    assert "injoignable" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "run_id",
+    [
+        "a/../../secret",
+        "..\\secret",
+        "../secret",
+        "x/y",
+        "/etc/passwd",
+        "C:/x",
+        "",
+        "..",
+        "a/..",
+        "%2e%2e/secret",
+        "n" * 10_000,
+    ],
+)
+def test_the_pull_route_refuses_a_run_id_that_is_a_path(
+    server, tmp_path: Path, monkeypatch, run_id: str,
+) -> None:
+    """Le run_id vient de l'URL : il ne doit jamais devenir un chemin.
+
+    Mesuré le 30/11 : `pull_status("a/../../secret")` rendait le contenu d'un
+    `secret.json` situé dans le PARENT du dossier d'état, sans que le dossier
+    `pull-a` existe — Windows normalise `..` lexicalement. `fail-closed` veut dire
+    qu'un identifiant qui n'est pas un nom de fichier est refusé, pas interprété.
+    """
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "pull-reel.json").write_text('{"state": "done"}', encoding="utf-8")
+    secret = tmp_path / "secret.json"  # parent du dossier d'état, hors périmètre
+    secret.write_text('{"secret": "hors du dossier"}', encoding="utf-8")
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(state))
+
+    status, data = _call(server, "GET", f"/models/pull/{run_id}")
+
+    assert status == 404, (status, data)
+    assert "hors du dossier" not in json.dumps(data, ensure_ascii=False), data
+
+
+def test_a_legitimate_run_id_still_reads_its_state(server, tmp_path: Path, monkeypatch) -> None:
+    """La validation ne doit pas casser l'identifiant que le produit fabrique."""
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "pull-1795989148-qwen2.5-7b.json").write_text(
+        '{"state": "done", "id": "1795989148-qwen2.5-7b"}', encoding="utf-8"
+    )
+    monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(state))
+
+    status, data = _call(server, "GET", "/models/pull/1795989148-qwen2.5-7b")
+
+    assert status == 200, (status, data)
+    assert data["state"] == "done"
 
 
 def test_the_catalog_lives_inside_the_package_so_it_ships() -> None:

@@ -18,6 +18,7 @@ warning instead of being presented as safe.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import platform
@@ -27,7 +28,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -406,33 +407,137 @@ def scan(
 OLLAMA_URL = os.environ.get("UHB_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 
 
+#: Connexion : court. Un Ollama éteint doit se voir vite, pas faire attendre le CLI.
+PULL_CONNECT_TIMEOUT = 10.0
+#: Silence toléré ENTRE DEUX LIGNES du flux. Une vérification de fichier peut durer
+#: des minutes sans rien envoyer (17 Go à relire) : ce n'est pas une panne, et le
+#: téléchargement, lui, continue côté Ollama.
+PULL_READ_TIMEOUT = 300.0
+
+
+def _ollama_endpoint(url: str) -> tuple[str, str, int, str]:
+    """Découpe `UHB_OLLAMA_URL` en ce que `http.client` attend, ou refuse.
+
+    Trois exigences, mesurées : un schéma `http(s)` (un `https://` ne doit pas
+    repartir en clair — vu le 30/11 : le faux serveur sans TLS a répondu 200), un
+    préfixe de chemin conservé (`/v1` → `/v1/api/pull`, comme le faisait `urlopen`),
+    et un port explicite.
+    """
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in {"http", "https"}:
+        raise MachineError(
+            f"UHB_OLLAMA_URL doit être http(s) : {url or '(vide)'}", status=503
+        )
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    path = (parts.path.rstrip("/") or "") + "/api/pull"
+    return parts.scheme, host, port, path
+
+
+#: Boucle locale : on s'y connecte DIRECTEMENT, même quand `HTTP_PROXY` est posé.
+#: Mesuré sur ce poste : `proxy_bypass("127.0.0.1")` rend False, donc un poste
+#: d'entreprise refuserait son propre Ollama — le cas d'usage normal.
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _proxy_for(host: str) -> str | None:
+    """Le proxy qui s'appliquerait à cet hôte DISTANT, ou None.
+
+    `urlopen` lisait `HTTP_PROXY`/`NO_PROXY` ; `http.client` ne lit rien. On ne
+    laisse pas ce changement passer en silence : si un proxy s'applique à un hôte
+    distant, le pull est refusé avec sa raison plutôt que de contourner la
+    configuration de l'opérateur. La boucle locale, elle, n'est jamais concernée :
+    un Ollama local derrière un proxy d'entreprise n'a pas de sens.
+    """
+    name = (host or "").lower().strip("[]")
+    if name in LOCAL_HOSTS or name.startswith("127."):
+        return None
+    proxies = urllib.request.getproxies()
+    if not proxies or urllib.request.proxy_bypass(host):
+        return None
+    return proxies.get("http") or proxies.get("https")
+
+
 def _ollama_pull(
     tag: str, on_progress: Callable[[dict[str, Any]], None] | None = None
 ) -> dict[str, Any]:
-    """Ask Ollama to pull a model, streaming its NDJSON progress."""
-    request = urllib.request.Request(
-        f"{OLLAMA_URL}/api/pull",
-        data=json.dumps({"model": tag, "stream": True}).encode(),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+    """Ask Ollama to pull a model, streaming its NDJSON progress.
+
+    Deux délais distincts, parce que les confondre ment : le premier juge la
+    connectabilité, le second la patience. Mesuré le 30/11 : avec un seul
+    `urlopen(timeout=…)`, un flux muet 2 s après la première ligne rendait
+    « Ollama injoignable » (502) alors que la progression était reçue et que le
+    téléchargement continuait — un 502 dit « relance le pull », ce qui est faux ici.
+
+    Ce qui est pris en charge : `http`, `https` (TLS), un préfixe de chemin.
+    Ce qui ne l'est pas : passer par un proxy — refusé nommément (503), parce que
+    `urlopen` le faisait et que `http.client` non. Ollama est un service local ;
+    un tunnel vers un Ollama distant n'est pas éprouvé ici.
+    """
+    scheme, host, port, path = _ollama_endpoint(OLLAMA_URL)
+    proxy = _proxy_for(host)
+    if proxy:
+        raise MachineError(
+            f"UHB_OLLAMA_URL={OLLAMA_URL} passerait par le proxy {proxy} : non pris en "
+            "charge. Ollama doit être joignable directement — retirer HTTP_PROXY / "
+            "HTTPS_PROXY, ou ajouter l'hôte à NO_PROXY.",
+            status=503,
+        )
+    factory = (
+        http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
     )
+    connection = factory(host, port, timeout=PULL_CONNECT_TIMEOUT)
     last: dict[str, Any] = {}
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
-            for raw in response:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line:
-                    continue
-                try:
-                    last = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if on_progress:
-                    on_progress(last)
-    except (urllib.error.URLError, OSError) as exc:
+        try:
+            connection.connect()
+        except TimeoutError as exc:
+            raise MachineError(
+                f"Ollama injoignable sur {OLLAMA_URL} : connexion sans réponse après "
+                f"{PULL_CONNECT_TIMEOUT:g} s",
+                status=502,
+            ) from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise MachineError(
+                f"Ollama injoignable sur {OLLAMA_URL} : {exc}", status=502
+            ) from exc
+        # À partir d'ici la connectivité est prouvée : seule la patience compte.
+        if connection.sock is not None:
+            connection.sock.settimeout(PULL_READ_TIMEOUT)
+        connection.request(
+            "POST",
+            path,
+            body=json.dumps({"model": tag, "stream": True}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        if response.status >= 400:
+            raise MachineError(
+                f"Ollama a répondu {response.status} au pull de {tag}", status=502
+            )
+        for raw in response:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                last = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if on_progress:
+                on_progress(last)
+    except TimeoutError as exc:
+        raise MachineError(
+            f"Ollama n'a rien envoyé pendant {PULL_READ_TIMEOUT:g} s : le suivi de "
+            "l'état est perdu, le téléchargement peut continuer côté Ollama. "
+            "Relancer le suivi, pas le pull.",
+            status=504,
+        ) from exc
+    except (OSError, http.client.HTTPException) as exc:
         raise MachineError(
             f"Ollama injoignable sur {OLLAMA_URL} : {exc}", status=502
         ) from exc
+    finally:
+        connection.close()
     return last
 
 
@@ -456,6 +561,36 @@ def authorise_pull(entry: dict[str, Any], profile: dict[str, Any], accept: bool)
         f"{'inconnue' if vram is None else f'{vram:g} Go'}",
         status=409,
     )
+
+
+#: Un `run_id` vient de l'URL (`/models/pull/<run_id>`) : c'est un NOM, jamais un
+#: chemin. Liste blanche stricte, et 128 caractères — au-delà, ce n'est pas un
+#: identifiant que le produit fabrique.
+RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _safe_run_id(run_id: Any) -> str:
+    """Rend un `run_id` utilisable comme nom de fichier, ou refuse.
+
+    Mesuré le 30/11 : `pull_status("a/../../secret")` rendait le contenu d'un
+    `secret.json` situé dans le PARENT du dossier d'état. Sous Windows, `..` est
+    normalisé lexicalement, donc `pull-a/..` annule le préfixe sans que `pull-a`
+    existe ; sous POSIX il suffit qu'un tel dossier existe. La construction
+    `directory / f"pull-{run_id}.json"` ne protège de rien : elle recopie.
+
+    Un identifiant qui n'est pas un nom est refusé AVANT toute construction de
+    chemin, et le message ne le répète pas — un run_id de 10 000 caractères n'a
+    rien à faire dans une réponse ni dans un journal.
+    """
+    if not isinstance(run_id, str) or ".." in run_id or not RUN_ID_PATTERN.fullmatch(run_id):
+        raise MachineError("téléchargement inconnu", status=404)
+    return run_id
+
+
+def _sanitise_run_id(raw: str) -> str:
+    """Fabrique un identifiant sur : ce que le produit écrit, il doit le relire."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", raw).strip("-")
+    return (cleaned or "pull")[:128]
 
 
 def status_directory(status_dir: Path | None = None) -> Path:
@@ -493,6 +628,10 @@ class StateWriteLost(RuntimeError):
 #: « starting » éternel et ne sait rien.
 _LOST_STATES: dict[str, dict[str, Any]] = {}
 _LOST_LOCK = threading.Lock()
+#: Vérifier « déjà en cours ? » puis écrire « starting » n'est pas atomique dans un
+#: serveur threadé : sans ce verrou, deux POST simultanés démarrent deux pulls.
+#: Il ne couvre PAS le téléchargement, qui dure des minutes.
+_PULL_START_LOCK = threading.Lock()
 
 
 def _discard(path: Path) -> None:
@@ -541,6 +680,64 @@ def _record_lost(
             _LOST_STATES.pop(next(iter(_LOST_STATES)))
 
 
+#: Fenêtre pendant laquelle un état `starting`/`downloading` compte comme « en cours ».
+#: Le worker réécrit l'état à chaque ligne du flux, et le budget de lecture vaut 300 s :
+#: au-delà de dix minutes sans écriture, le fichier est un vestige, pas un pull vivant.
+ACTIVE_PULL_WINDOW = 600.0
+
+
+def _write_status_file(status_file: Path, payload: dict[str, Any]) -> None:
+    """Écrit l'état, en attendant un lecteur qui tient le fichier.
+
+    L'écriture reste atomique (tmp + ``os.replace``). Sur Windows, ``os.replace``
+    échoue avec WinError 5 tant qu'un autre handle lit la cible : un lecteur qui
+    interroge l'état toutes les 20 ms suffisait à transformer un succès en
+    « échec ». On réessaie donc jusqu'à ``STATE_WRITE_BUDGET``, attente croissante,
+    puis on lève : l'appelant doit alors dire « état perdu », pas « téléchargement
+    échoué ».
+    """
+
+    temporary = status_file.with_suffix(".tmp")
+    temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    deadline = time.monotonic() + STATE_WRITE_BUDGET
+    delay = STATE_WRITE_FIRST_DELAY
+    while True:
+        try:
+            os.replace(temporary, status_file)
+            return
+        except PermissionError as exc:
+            if time.monotonic() >= deadline:
+                _discard(temporary)
+                raise StateWriteLost(
+                    f"{status_file.name} est tenu par un autre lecteur : {exc}"
+                ) from exc
+            time.sleep(delay)
+            delay = min(delay * 2, STATE_WRITE_MAX_DELAY)
+
+
+def _active_pull(directory: Path, entry_id: str) -> str | None:
+    """Le run_id d'un pull DÉJÀ EN COURS pour cette entrée, s'il y en a un.
+
+    « En cours » = état `starting`/`downloading` ET fichier récent. L'ancienneté
+    compte autant que l'état : un worker tué laisse un `downloading` pour toujours,
+    et un fichier d'hier ne doit pas empêcher un téléchargement d'aujourd'hui. Un
+    état illisible n'est pas un pull en cours — on ne bloque pas sur un JSON tronqué.
+    """
+    now = time.time()
+    for path in sorted(directory.glob("pull-*.json")):
+        try:
+            if now - path.stat().st_mtime > ACTIVE_PULL_WINDOW:
+                continue
+            state = _read_status(path)
+        except (OSError, ValueError):
+            continue
+        if state.get("entry_id") != entry_id:
+            continue
+        if state.get("state") in {"starting", "downloading"}:
+            return str(state.get("id") or path.name[len("pull-") : -len(".json")])
+    return None
+
+
 def start_pull(
     entry_id: str,
     accept: bool,
@@ -557,49 +754,37 @@ def start_pull(
     measured = profile if profile is not None else measure_profile()
     mode = authorise_pull(entry, measured, accept)
 
-    run_id = (
-        token or f"{int(time.time())}-{entry_id.replace(':', '-').replace('/', '-')}"
-    )
     directory = status_directory(status_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    status_file = directory / f"pull-{run_id}.json"
+    # Vérifier puis réserver n'est pas atomique : deux POST simultanés peuvent passer
+    # la vérification avant que le premier ait écrit « starting ». Le verrou couvre la
+    # vérification ET la création de l'état ; le téléchargement, lui, reste dehors.
+    with _PULL_START_LOCK:
+        running = _active_pull(directory, entry_id)
+        if running is not None:
+            raise MachineError(f"téléchargement déjà en cours : {running}", status=409)
+        # Un identifiant à la seconde collisionne : deux clics, ou deux pulls successifs
+        # dans la même seconde, écrasaient le même fichier d'état. Nanosecondes + 3 octets
+        # aléatoires, et tout reste dans la liste blanche des noms de fichier.
+        run_id = _sanitise_run_id(
+            token
+            or f"{time.time_ns()}-{entry_id.replace(':', '-').replace('/', '-')}"
+            f"-{os.urandom(3).hex()}"
+        )
+        status_file = directory / f"pull-{run_id}.json"
+        _write_status_file(
+            status_file,
+            {
+                "id": run_id,
+                "entry_id": entry_id,
+                "mode": mode,
+                "state": "starting",
+                "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            },
+        )
 
     def write(payload: dict[str, Any]) -> None:
-        """Écrit l'état, en attendant un lecteur qui tient le fichier.
-
-        L'écriture reste atomique (tmp + ``os.replace``). Sur Windows, ``os.replace``
-        échoue avec WinError 5 tant qu'un autre handle lit la cible : un lecteur qui
-        interroge l'état toutes les 20 ms suffisait à transformer un succès en
-        « échec ». On réessaie donc jusqu'à ``STATE_WRITE_BUDGET``, attente
-        croissante, puis on lève : l'appelant doit alors dire « état perdu », pas
-        « téléchargement échoué ».
-        """
-        temporary = status_file.with_suffix(".tmp")
-        temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        deadline = time.monotonic() + STATE_WRITE_BUDGET
-        delay = STATE_WRITE_FIRST_DELAY
-        while True:
-            try:
-                os.replace(temporary, status_file)
-                return
-            except PermissionError as exc:
-                if time.monotonic() >= deadline:
-                    _discard(temporary)
-                    raise StateWriteLost(
-                        f"{status_file.name} est tenu par un autre lecteur : {exc}"
-                    ) from exc
-                time.sleep(delay)
-                delay = min(delay * 2, STATE_WRITE_MAX_DELAY)
-
-    write(
-        {
-            "id": run_id,
-            "entry_id": entry_id,
-            "mode": mode,
-            "state": "starting",
-            "started": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        }
-    )
+        _write_status_file(status_file, payload)
 
     def worker() -> None:
         succeeded = False
@@ -703,10 +888,15 @@ def pull_status(run_id: str, status_dir: Path | None = None) -> dict[str, Any]:
         lost = _LOST_STATES.get(run_id)
     if lost is not None:
         return dict(lost)
+    run_id = _safe_run_id(run_id)
     directory = status_directory(status_dir)
-    target = directory / f"pull-{run_id}.json"
+    target = (directory / f"pull-{run_id}.json").resolve()
+    # Ceinture et bretelles : même si la liste blanche évoluait, le fichier lu doit
+    # rester dans le dossier d'état. Un `..` qui passe malgré tout ne sort pas d'ici.
+    if target.parent != directory.resolve():
+        raise MachineError("téléchargement inconnu", status=404)
     if not target.is_file():
-        raise MachineError(f"téléchargement inconnu : {run_id}", status=404)
+        raise MachineError("téléchargement inconnu", status=404)
     return _read_status(target)
 
 
