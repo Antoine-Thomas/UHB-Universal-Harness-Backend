@@ -185,9 +185,12 @@ def test_ingest_writes_nothing_when_every_candidate_fails(repo: Path, monkeypatc
 def test_ingest_without_a_mode_fails_closed(repo: Path, monkeypatch):
     """No mode = no envelope: the write path refuses instead of assuming one."""
     called: list[str] = []
-    monkeypatch.setattr(
-        "uhb.hub.wiki.scripts.ingest.default_llm", lambda _p: called.append("plain") or "{}"
-    )
+
+    def fake_llm(_prompt: str) -> str:
+        called.append("plain")
+        return "{}"
+
+    monkeypatch.setattr("uhb.hub.wiki.scripts.ingest.default_llm", fake_llm)
 
     with pytest.raises(ModeRequired) as caught:
         ingest(add_source(repo), workspace=wiki_root(repo), project=repo)

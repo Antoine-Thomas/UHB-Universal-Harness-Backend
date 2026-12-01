@@ -18,6 +18,7 @@ import http.client
 import json
 import os
 import sys
+from typing import Any
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -189,9 +190,12 @@ def test_the_real_profile_measures_something_here() -> None:
 def test_no_accept_means_no_download(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setenv("UHB_MODELS_STATUS_DIR", str(tmp_path))
     calls: list[str] = []
-    monkeypatch.setattr(
-        machine, "_ollama_pull", lambda tag, progress=None: calls.append(tag) or {}
-    )
+
+    def fake_pull(tag: str, progress: Any = None) -> dict[str, Any]:
+        calls.append(tag)
+        return {}
+
+    monkeypatch.setattr(machine, "_ollama_pull", fake_pull)
 
     with pytest.raises(machine.MachineError) as refusal:
         machine.start_pull(
@@ -310,11 +314,12 @@ def test_the_pull_route_refuses_without_accept(server) -> None:
 
 def test_the_pull_route_starts_with_accept(server, monkeypatch, tmp_path: Path) -> None:
     seen: list[str] = []
-    monkeypatch.setattr(
-        machine,
-        "_ollama_pull",
-        lambda tag, progress=None: seen.append(tag) or {"status": "success"},
-    )
+
+    def fake_pull(tag: str, progress: Any = None) -> dict[str, Any]:
+        seen.append(tag)
+        return {"status": "success"}
+
+    monkeypatch.setattr(machine, "_ollama_pull", fake_pull)
 
     status, data = _call(
         server, "POST", "/models/pull", {"entry_id": "qwen2.5:7b", "accept": True}
@@ -391,9 +396,12 @@ def test_a_file_that_stays_locked_names_a_lost_state_not_a_failed_download(
 
     monkeypatch.setattr(machine.os, "replace", refuse_after_start)
 
+    def fake_pull(tag: str, progress: Any = None) -> dict[str, Any]:
+        return {"status": "success"}
+
     machine.start_pull(
         "qwen2.5:7b", True, token="verrou",
-        pull_fn=lambda tag, progress=None: {"status": "success"},
+        pull_fn=fake_pull,
     )
 
     state = _wait_done("verrou")
@@ -522,9 +530,12 @@ def test_a_lost_state_leaves_no_temporary_behind(tmp_path: Path, monkeypatch) ->
 
     monkeypatch.setattr(machine.os, "replace", refuse_later)
 
+    def fake_pull(tag: str, progress: Any = None) -> dict[str, Any]:
+        return {"status": "success"}
+
     machine.start_pull(
         "qwen2.5:7b", True, token="restes",
-        pull_fn=lambda tag, progress=None: {"status": "success"},
+        pull_fn=fake_pull,
     )
 
     assert _wait_done("restes")["state"] == "state_lost"

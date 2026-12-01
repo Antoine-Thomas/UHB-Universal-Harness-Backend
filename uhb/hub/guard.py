@@ -57,7 +57,7 @@ def check(
     mode's globs are written against — not necessarily the wiki root, since a
     wiki usually lives inside a larger repository.
     """
-    return _spec(mode).check_write(path, workspace=project)
+    return _spec(mode).check_write(str(path), workspace=project)
 
 
 def preflight(

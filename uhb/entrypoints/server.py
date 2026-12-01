@@ -30,7 +30,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
@@ -121,7 +121,7 @@ def _purge_expired() -> None:
 #: The implementations behind `POST /tools/<name>`. One table, so the catalogue and
 #: the dispatch cannot disagree about what exists; a name in `catalog.TOOLS` with no
 #: entry here answers 500 "catalogued but not wired", which is the bug it is.
-TOOL_CALLS = {
+TOOL_CALLS: dict[str, Callable[..., dict[str, Any]]] = {
     "desktop_windows": desktop.windows,
     "desktop_snapshot": desktop.snapshot,
     "desktop_find": desktop.find,
@@ -966,7 +966,7 @@ def make_server(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> Threading
     # one created — the test suite builds several.
     handler = type("BoundHandler", (Handler,), {"owner": None})
     server = ThreadingHTTPServer((host, port), handler)
-    handler.owner = server
+    setattr(handler, "owner", server)
     return server
 
 

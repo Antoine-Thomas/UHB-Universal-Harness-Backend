@@ -23,6 +23,7 @@ import json
 import os
 import sys
 import time
+from typing import Any
 
 RACINE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, RACINE)
@@ -55,7 +56,7 @@ def _logger_recherche(question, k, source, fragments):
 
 # --- memoisation des chargeurs de chercher.py (le fichier lui-meme n'est pas modifie) --------
 moteur.charger = functools.lru_cache(maxsize=1)(moteur.charger)
-_cache_modele = {}
+_cache_modele: dict[str, Any] = {}
 _charger_modele_origine = moteur.charger_modele
 
 
@@ -83,7 +84,7 @@ class RequeteRecherche(BaseModel):
 
 
 class RequeteEmbeddings(BaseModel):
-    input: object = Field(..., description="texte ou liste de textes")
+    input: str | list[str] = Field(..., description="texte ou liste de textes")
     model: str = Field(None, description="ignore, present pour la compatibilite OpenAI")
     prefix: str = Field("query: ", description="prefixe e5 : « query: » (question) ou « passage: » (document)")
 
