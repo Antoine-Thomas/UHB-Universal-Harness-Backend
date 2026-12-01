@@ -41,7 +41,7 @@ class Health:
         )
         reachable = 0
         for name, result in zip(providers, results):
-            if isinstance(result, Exception):
+            if isinstance(result, BaseException):
                 checks[name] = {"reachable": False, "error": type(result).__name__}
                 continue
             checks[name] = result

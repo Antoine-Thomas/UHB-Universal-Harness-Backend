@@ -50,9 +50,17 @@ def test_the_other_platforms_are_not_pretended(monkeypatch, platform: str, code:
     assert status["platform"] in ("macos", "linux")
 
 
+def _record_opened(opened: list[str]):
+    def open_in_browser(url: str, new: int = 2) -> bool:
+        opened.append(url)
+        return True
+
+    return open_in_browser
+
+
 def test_an_unsafe_url_is_refused_before_any_browser_call(monkeypatch) -> None:
     opened: list[str] = []
-    monkeypatch.setattr(desktop.webbrowser, "open", lambda url, new=2: opened.append(url) or True)
+    monkeypatch.setattr(desktop.webbrowser, "open", _record_opened(opened))
 
     for unsafe in ("file:///C:/Windows/win.ini", "javascript:alert(1)", "ftp://x/y", "", "wiki"):
         result = desktop.open_url(unsafe)
@@ -63,7 +71,7 @@ def test_an_unsafe_url_is_refused_before_any_browser_call(monkeypatch) -> None:
 
 def test_a_https_url_is_opened(monkeypatch) -> None:
     opened: list[str] = []
-    monkeypatch.setattr(desktop.webbrowser, "open", lambda url, new=2: opened.append(url) or True)
+    monkeypatch.setattr(desktop.webbrowser, "open", _record_opened(opened))
 
     result = desktop.open_url("https://fr.wikipedia.org/wiki/Accueil")
 

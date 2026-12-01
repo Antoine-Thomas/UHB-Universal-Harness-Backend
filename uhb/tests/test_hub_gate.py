@@ -8,6 +8,8 @@ are unchanged and the call raised.
 
 from __future__ import annotations
 
+from typing import cast
+
 import json
 import shutil
 from pathlib import Path
@@ -229,7 +231,7 @@ def _contradiction_llm() -> FakeLLM:
             self.calls.append(prompt)
             return answer(prompt)
 
-    return Repeater()
+    return cast(FakeLLM, Repeater())
 
 
 def test_lint_cannot_update_the_registry_in_a_read_only_mode(repo: Path):

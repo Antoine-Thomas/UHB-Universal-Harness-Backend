@@ -626,7 +626,9 @@ def _kill_tree(process: subprocess.Popen) -> None:
             process.kill()
         return
     try:
-        os.killpg(os.getpgid(process.pid), 9)
+        # POSIX only: the Windows branch returned above. typeshed on Windows has
+        # no `killpg`/`getpgid`, hence the single line-level ignore.
+        os.killpg(os.getpgid(process.pid), 9)  # type: ignore[attr-defined]
     except (OSError, ProcessLookupError):
         process.kill()
 

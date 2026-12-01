@@ -521,13 +521,13 @@ def _brain_start(args: argparse.Namespace) -> int:
 
         elif name == "mari":
             candidates = [bin_dir / "mari" / "Bridge.exe", bin_dir / "mari" / "Bridge.dll"]
-            found = next((path for path in candidates if path.is_file()), None)
-            if found is None:
+            bridge = next((path for path in candidates if path.is_file()), None)
+            if bridge is None:
                 missing.append(
                     "mari: run `python -m uhb.services.install --with mari` "
                     "(bridge ships here; needs `git submodule update`)")
                 continue
-            launched.append((name, "http://127.0.0.1:55553", [str(found)]))
+            launched.append((name, "http://127.0.0.1:55553", [str(bridge)]))
 
     for line in missing:
         print(f"  skip  {line}")
@@ -564,7 +564,7 @@ def _docs(args: argparse.Namespace) -> int:
     path = panel.manual_path("fr")
     english = panel.manual_path("en")
     base = f"http://{args.host}:{args.port}"
-    payload = {
+    payload: dict[str, Any] = {
         "manual": str(path),
         "installed": path.is_file(),
         "size": path.stat().st_size if path.is_file() else 0,

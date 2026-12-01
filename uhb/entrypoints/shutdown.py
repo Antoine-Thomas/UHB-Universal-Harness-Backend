@@ -255,11 +255,11 @@ def _windows_listeners(port: int, runner: Runner) -> list[Listener]:
         parts = line.split()
         if len(parts) < 5 or parts[0].upper() != "TCP":
             continue
-        local, state, pid = parts[1], parts[3].upper(), parts[4]
+        local, state, pid_text = parts[1], parts[3].upper(), parts[4]
         if not local.endswith(f":{port}") or state != "LISTENING":
             continue
-        if pid.isdigit() and int(pid) not in pids:
-            pids.append(int(pid))
+        if pid_text.isdigit() and int(pid_text) not in pids:
+            pids.append(int(pid_text))
     found: list[Listener] = []
     for pid in pids:
         _code, listing, _err = runner(

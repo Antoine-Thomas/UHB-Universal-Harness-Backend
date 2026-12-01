@@ -29,6 +29,7 @@ import re
 import sys
 import time
 import unicodedata
+from typing import Any
 
 RACINE = os.path.dirname(os.path.abspath(__file__))
 INDEX = os.path.join(RACINE, "index.faiss")
@@ -156,8 +157,8 @@ def charger_modele(manifeste):
 # --------------------------------------------------------------------------------------
 RERANK_MODELE_DEFAUT = "ms-marco-MultiBERT-L-12"    # seul modele multilingue de FlashRank (mesures dans le log)
 RERANK_CACHE = os.path.join(RACINE, "models_flashrank")
-_rerankers = {}
-_rerank_erreurs = {}
+_rerankers: dict[str, Any] = {}
+_rerank_erreurs: dict[str, str] = {}
 
 
 def reglages_rerank():

@@ -224,7 +224,7 @@ def measure_profile() -> dict[str, Any]:
     except OSError:
         disk = None
     cpu_name = platform.processor() or platform.machine() or None
-    profile = {
+    profile: dict[str, Any] = {
         "os": platform.system(),
         "arch": platform.machine(),
         "python": platform.python_version(),

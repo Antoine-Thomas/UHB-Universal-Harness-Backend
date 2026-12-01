@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .types import MemorySyncResult
+
+if TYPE_CHECKING:  # the guard imports this module's callers at runtime
+    from ..hub.modes import ModeSpec
 
 FILENAMES: dict[str, str] = {
     "claude": "CLAUDE.md",
@@ -41,7 +45,7 @@ class MemorySync:
         harness: str = "hermes",
         project: str = "",
         topic: str = "",
-        mode: object | None = None,
+        mode: ModeSpec | str | None = None,
         scope: str | Path | None = None,
     ) -> None:
         self.workspace = Path(workspace)
