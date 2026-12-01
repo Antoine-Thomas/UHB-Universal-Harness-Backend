@@ -12,7 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # `macos-15-intel` (x86_64, standard runner) instead of `macos-latest`
+        # (arm64): on 2026-11-30 the arm64 queue cancelled four jobs on the UH
+        # repository after 15 min with zero steps executed (run 46505915968 and
+        # its rerun). Same macOS generation, same suite; the arm64 path is
+        # covered weekly by `macos-arm64-weekly.yml`, out of the blocking path.
+        os: [ubuntu-latest, macos-15-intel, windows-latest]
         python: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
