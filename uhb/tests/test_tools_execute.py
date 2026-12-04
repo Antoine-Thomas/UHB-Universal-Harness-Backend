@@ -12,15 +12,15 @@ a byte is written, and the child must not see the operator's API keys.
 from __future__ import annotations
 
 import base64
-import http.client
 import json
-import threading
+import os
 import time
 from pathlib import Path
 
 import pytest
 
 from uhb.hub.modes import ModeRequired, ModeViolation, UnknownMode, get_mode
+from uhb.tests.conftest import _Server
 from uhb.tools import CodeExecutionError, execute_code
 from uhb.tools import execute as tool
 
@@ -450,65 +450,9 @@ def test_the_harness_files_are_never_reported_as_artefacts() -> None:
 # --------------------------------------------------------------------------- #
 # the HTTP route
 # --------------------------------------------------------------------------- #
-class _Server:
-    def __init__(self, port: int, module) -> None:
-        self.port = port
-        self._module = module
-        #: `post()` mints the approval an interface obtains after the operator
-        #: clicked, so the tests that are not about approvals keep testing what
-        #: they were written for. The approval tests call ``post_unapproved``.
-        self.approved = True
-
-    def serve_mode(self, mode: str) -> None:
-        """The mode the next request is served under (Handler.mode is per request)."""
-        self._module.Handler.mode = mode
-
-    def post(self, path: str, payload: dict) -> tuple[int, dict]:
-        if path == "/tools/execute" and self.approved:
-            payload = {**payload, "approval_id": self.approval()}
-        return self.post_unapproved(path, payload)
-
-    def post_unapproved(self, path: str, payload: dict) -> tuple[int, dict]:
-        """The raw call: no nonce added, whatever the path."""
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
-        try:
-            conn.request(
-                "POST", path,
-                body=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            response = conn.getresponse()
-            return response.status, json.loads(response.read().decode())
-        finally:
-            conn.close()
-
-    def approval(self, tool: str = "execute_code") -> str:
-        """Mint a nonce the way an interface does, after the operator clicked."""
-        status, data = self.post_unapproved("/tools/approvals", {"tool": tool})
-        assert status == 200, data
-        return str(data["approval_id"])
-
-    def execute(self, code: str, **extra) -> tuple[int, dict]:
-        """Approved `POST /tools/execute`, spelled out rather than implied."""
-        body = {"code": code, "approval_id": self.approval(), **extra}
-        return self.post_unapproved("/tools/execute", body)
-
-
-@pytest.fixture()
-def http_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from uhb.entrypoints import server as server_module
-
-    monkeypatch.setenv(tool.RUNS_ENV, str(tmp_path / "runs"))
-    original = server_module.Handler.mode
-    httpd = server_module.make_server(0, "127.0.0.1")
-    threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01), daemon=True).start()
-    helper = _Server(httpd.server_address[1], server_module)
-    try:
-        yield helper
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        server_module.Handler.mode = original
+#: The helper and its `http_server` fixture live in `conftest.py` since P0-3A: the
+#: operator-secret tests drive the same server, and a fixture imported from another
+#: test module collides with every parameter of the same name (F811).
 
 
 def test_the_server_executes_as_its_own_mode(http_server: _Server) -> None:
@@ -713,7 +657,7 @@ def test_without_an_approval_nothing_runs(http_server: _Server) -> None:
 
 def test_an_approval_authorises_one_run(http_server: _Server) -> None:
     http_server.serve_mode("dev")
-    nonce = http_server.approval()
+    nonce = http_server.approval(params={"code": "print('one')"})
 
     first = http_server.post_unapproved(
         "/tools/execute", {"code": "print('one')", "approval_id": nonce}
@@ -731,8 +675,12 @@ def test_an_approval_authorises_one_run(http_server: _Server) -> None:
 def test_an_expired_approval_is_refused(http_server: _Server) -> None:
     """Expiry is enforced by UHB, not by the client forgetting to retry."""
     http_server.serve_mode("dev")
-    stale = http_server.approval()
-    http_server._module._APPROVALS[stale] = (time.monotonic() - 1.0, "execute_code")
+    stale = http_server.approval(params={"code": "print('late')"})
+    digest = http_server._module.approval_digest(
+        "execute_code", {"code": "print('late')"}, cwd=os.getcwd(), mode="dev"
+    )
+    # Trois éléments depuis P0-1 : (expiration, outil, empreinte de l'action).
+    http_server._module._APPROVALS[stale] = (time.monotonic() - 1.0, "execute_code", digest)
 
     status, data = http_server.post_unapproved(
         "/tools/execute", {"code": "print('late')", "approval_id": stale}
@@ -740,6 +688,42 @@ def test_an_expired_approval_is_refused(http_server: _Server) -> None:
 
     assert status == 403
     assert data["error"]["code"] == "approval_required"
+
+
+def test_an_approval_for_another_code_is_refused_with_409(http_server: _Server) -> None:
+    """P0-1 : le nonce couvre CETTE action, pas le nom de l'outil.
+
+    C'est le défaut mesuré le 02/12 : un nonce minté pour un extrait autorisait
+    n'importe quel autre extrait pendant les 120 s du TTL. Le refus est typé, pour que
+    l'interface puisse dire « redemande » au lieu de « impossible ».
+    """
+    http_server.serve_mode("dev")
+    nonce = http_server.approval(params={"code": "print('one')"})
+
+    status, data = http_server.post_unapproved(
+        "/tools/execute", {"code": "print('two')", "approval_id": nonce}
+    )
+
+    assert status == 409, data
+    assert data["error"]["code"] == "approval_params_mismatch"
+    assert data["error"]["type"] == "forbidden"
+
+
+def test_an_approval_survives_a_different_timeout(http_server: _Server) -> None:
+    """T7 : l'enveloppe change, l'action non — l'accord reste valide.
+
+    Lier l'empreinte au timeout casserait l'accord dès qu'un réglage change, et
+    pousserait à redemander systématiquement : la sécurité par la lassitude ne tient
+    pas.
+    """
+    http_server.serve_mode("dev")
+    nonce = http_server.approval(params={"code": "print('x')"})
+
+    status, data = http_server.post_unapproved(
+        "/tools/execute", {"code": "print('x')", "timeout": 10, "approval_id": nonce}
+    )
+
+    assert status == 200, data
 
 
 def test_an_unknown_approval_is_refused(http_server: _Server) -> None:

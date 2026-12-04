@@ -205,6 +205,34 @@ It is **containment, not a security boundary**: the snippet runs as your user, w
 your filesystem. That is the point — plot my data, check this regex — and it is why
 the HTTP route stays on loopback. See `uhb/tools/README.md` for the full contract.
 
+#### Who may ask: the operator's secret
+
+`POST /tools/approvals` and `POST /tools/execute` require a secret the **operator**
+creates — distinct from the shutdown token on purpose, so that one leaked token costs
+one capability instead of three:
+
+```bash
+python -c "import pathlib,secrets; p=pathlib.Path.home()/'.uhb'/'operator-token'; p.parent.mkdir(parents=True, exist_ok=True); p.write_text(secrets.token_urlsafe(32)+chr(10))"
+```
+
+Resolution is `$UHB_OPERATOR_TOKEN`, then `$UHB_OPERATOR_TOKEN_FILE`, then
+`~/.uhb/operator-token`. UHB never generates it: a secret a program writes for itself
+protects nobody, and a missing secret means *refuse*, never *skip the check*. Three
+refusals, three codes, because they are three different things to fix:
+
+| HTTP | `code` | What it means |
+| --- | --- | --- |
+| 403 | `operator_token_not_configured` | the server has no secret: run the command above (read per request, so no restart) |
+| 403 | `operator_token_missing` | the `X-UHB-Token` header is absent |
+| 403 | `operator_token_invalid` | the header does not match this server's secret |
+
+**The limit, written where it bites:** a process running under the same Windows
+account and able to read the secret file can reproduce these calls. This gate stops
+other users, sandboxed sessions, network clients and accidents; it is not
+authentication of the person. Closing that case means running UHB under a different
+identity, or in a container, with an ACL on the socket — a separate change, not a
+longer token.
+
 ### The tool catalogue
 
 Every tool UHB can run is described once, in `uhb/tools/catalog.py`, built from the
@@ -505,6 +533,28 @@ gate belongs nowhere near an interactive path.
   neither has been driven by a live control plane yet
 - ☐ 3.4 release: 1.0.0 — `CHANGELOG.md` entry, version bump, tag, GitHub release,
   PyPI upload (`docs/RELEASING.md` is the checklist)
+- ☐ 3.5 write gate, decided state: `commit()` stages every file, then swaps; an IO
+  error on the third swap restores the first two and `WriteBatchError` names what is
+  left on disk. **Delivered locally, uncommitted** — `uhb/tests/test_guard_batch.py`
+  (9 tests, red on the previous `commit()`), full suite 519 passed. The gate itself was
+  already fail-closed: no caller wraps it in `try/except`, and a test now pins it.
+  This is *application-level* restoration, **not** filesystem atomicity: a crash of the
+  process or the machine between two swaps leaves an intermediate state on disk, and
+  nothing replays it
+- ☐ 3.6 effects at the call site: `fs:read`, `fs:write`, `net:egress`, `process:spawn`,
+  `git:push`, derived from declared capabilities and never from the tool's name — a rename
+  must not move a permission. A table here would describe effects this module never sees:
+  `guard.py` mediates writes, and nothing else
+- ☐ 3.7 egress secrets: refuse a request whose URL or payload carries a secret (high
+  entropy, `.env` patterns). Threshold and false-positive corpus measured **before** the
+  rule ships — hashes, base64 images, public keys and commit ids are the obvious casualties
+- ☑ 3.8 approvals — delivered locally, **uncommitted**: `sha256(tool, params, cwd, mode,
+  policy)` recomputed at execution, `409 approval_params_mismatch`, a nonce burned even on
+  divergence, 120 s TTL; and an operator secret distinct from the shutdown token required
+  on the two routes that run code, with three typed 403s. The order of work lives in UH's
+  `docs/ROADMAP_UH_V2.md` (lots E1–E5). A verifier that raises or returns something that is
+  not a sha256 fingerprint now answers `500 approval_check_failed` — nothing runs, the nonce
+  is already burned, and the response carries no traceback (E1b)
 
 ## Tests
 

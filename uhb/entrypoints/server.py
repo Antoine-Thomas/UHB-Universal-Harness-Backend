@@ -23,11 +23,16 @@ because the policy is loopback-first, not browser-first.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
+import os
 import re
 import secrets
 import threading
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -78,43 +83,300 @@ POST_ROUTES = ("/v1/chat/completions", "/v1/messages", "/route", "/rag/reindex",
 #: the nonce, keeps it in memory, accepts it once, and forgets it on expiry. An
 #: interface can then only *carry* the operator's decision, never manufacture one.
 APPROVAL_TTL = 120.0
-#: `{nonce: (expiry, tool)}`. In memory on purpose: a restart asks again, and no
-#: permission decision is ever written to disk.
-_APPROVALS: dict[str, tuple[float, str]] = {}
+#: Bumped when the *meaning* of an approval changes — a new field in the digest, a
+#: changed policy rule. Two peers of different versions then disagree on the digest
+#: instead of silently agreeing on the weaker reading.
+POLICY_VERSION = 1
+#: `{nonce: (expiry, tool, digest)}`. In memory on purpose: a restart asks again, and
+#: no permission decision is ever written to disk. The third element is what makes an
+#: approval cover *one action*: a nonce minted for `print(1)` cannot authorise anything
+#: else, which is the hole measured on 2026-12-02.
+_APPROVALS: dict[str, tuple[float, str, str]] = {}
 _APPROVALS_LOCK = threading.Lock()
 
+# --- the operator's secret -------------------------------------------------
+#: A secret the *operator* creates, distinct from the shutdown token on purpose: being
+#: allowed to stop the stack must not imply being allowed to run code inside it. One
+#: leaked token should cost one capability, not three.
+OPERATOR_TOKEN_ENV = "UHB_OPERATOR_TOKEN"
+OPERATOR_TOKEN_FILE_ENV = "UHB_OPERATOR_TOKEN_FILE"
+#: The same header as /shutdown — one convention, two secrets. Sending the shutdown
+#: token here is a 403, not a silent pass.
+OPERATOR_TOKEN_HEADER = "X-UHB-Token"
+#: Said in every refusal: a boundary documented only in a README is a boundary nobody
+#: reads at the moment it matters.
+OPERATOR_LIMIT = (
+    "A process running under the same Windows account and able to read the secret "
+    "file can reproduce these calls."
+)
 
-def issue_approval(tool: str, ttl: float = APPROVAL_TTL) -> dict[str, Any]:
-    """Mint a single-use approval for one tool call."""
+
+def operator_token_path() -> Path:
+    """Where the operator keeps the secret: ``$UHB_OPERATOR_TOKEN_FILE`` or ``~/.uhb``."""
+    configured = os.environ.get(OPERATOR_TOKEN_FILE_ENV, "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return Path.home() / ".uhb" / "operator-token"
+
+
+def operator_secret() -> str:
+    """The operator secret, or "" when there is none. Never created, never logged.
+
+    Unlike the shutdown token, this one is never generated on first use: a secret a
+    program writes for itself protects nobody. Absent means refuse.
+    """
+    from_env = os.environ.get(OPERATOR_TOKEN_ENV, "").strip()
+    if from_env:
+        return from_env
+    try:
+        return operator_token_path().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        # Un fichier présent mais pas en UTF-8 vaut « pas de secret » : le refus typé
+        # est le comportement voulu, et `UnicodeDecodeError` n'est pas un `OSError` —
+        # sans ce cas, l'exception remontait jusqu'au handler, ou jusqu'au démarrage.
+        return ""
+
+
+def operator_token_hint() -> str:
+    """The command that makes the failure reparable in one paste.
+
+    Le chemin est injecté par ``repr``, jamais dans une chaîne brute : un profil nommé
+    ``o'brien`` produisait un chemin inséré entre ``r'…'``, où l'apostrophe fermait la
+    chaîne. La commande avait l'air valide et levait une SyntaxError à l'exécution —
+    c'est-à-dire au moment précis où l'utilisateur cherchait à se dépanner.
+    """
+    path = operator_token_path()
+    command = (
+        'python -c "import pathlib,secrets; '
+        f"p=pathlib.Path({str(path)!r}); "
+        "p.parent.mkdir(parents=True, exist_ok=True); "
+        'p.write_text(secrets.token_urlsafe(32)+chr(10))"'
+    )
+    return (
+        f"no operator secret is configured: {OPERATOR_TOKEN_ENV} is unset and {path} "
+        f"does not exist. Create it with:\n    {command}"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorCheck:
+    """Whether the caller holds the operator secret, and the refusal when it does not."""
+
+    ok: bool
+    status: int = 200
+    code: str = ""
+    message: str = ""
+
+
+def check_operator(given: str | None) -> OperatorCheck:
+    """Three refusals, because they are three different problems to fix."""
+    secret = operator_secret()
+    if not secret:
+        return OperatorCheck(
+            False, 403, "operator_token_not_configured",
+            operator_token_hint() + "\n" + OPERATOR_LIMIT,
+        )
+    value = (given or "").strip()
+    if not value:
+        return OperatorCheck(
+            False, 403, "operator_token_missing",
+            f"this route needs the operator secret in the {OPERATOR_TOKEN_HEADER} header "
+            f"(the operator's copy is {operator_token_path()}). " + OPERATOR_LIMIT,
+        )
+    if not hmac.compare_digest(value.encode("utf-8"), secret.encode("utf-8")):
+        return OperatorCheck(
+            False, 403, "operator_token_invalid",
+            f"{OPERATOR_TOKEN_HEADER} does not match this server's operator secret "
+            f"({operator_token_path()}). " + OPERATOR_LIMIT,
+        )
+    return OperatorCheck(True)
+
+
+#: An absolute Windows path, `C:\...` or `C:/...`. Only those are normalised: an
+#: ordinary string — a shell command, a snippet — stays verbatim.
+_WINDOWS_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _canonical(value: Any) -> Any:
+    """Canonical form of one parameter, so that two equal actions hash equally.
+
+    Resolved: absolute Windows paths (case and separators). Verbatim: everything else,
+    and in particular a shell command — spaces, quotes and operators change its meaning,
+    so normalising them would approve something other than what the operator was shown.
+    """
+    if isinstance(value, Mapping):
+        return {
+            str(key): _canonical(item)
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_canonical(item) for item in value]
+    if isinstance(value, str) and os.name == "nt" and _WINDOWS_PATH.match(value):
+        try:
+            return os.path.normcase(str(Path(value).resolve()))
+        except OSError:  # a path we cannot resolve is compared as written
+            return value
+    return value
+
+
+def approval_digest(
+    tool: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    cwd: str | None = None,
+    mode: str | None = None,
+    policy: int = POLICY_VERSION,
+) -> str:
+    """The fingerprint of one action: what it is, and the context it would run in.
+
+    Covers `params` (the body actually executed), the working directory, the mode and
+    the policy version. It does **not** cover the envelope (``timeout``,
+    ``include_base64``): binding those would break an approval on a setting change and
+    teach everyone to re-ask without reading.
+    """
+    payload = {
+        "tool": str(tool),
+        "params": _canonical(dict(params or {})),
+        "cwd": _canonical(str(cwd)) if cwd else "",
+        "mode": str(mode or ""),
+        "policy": int(policy),
+    }
+    # `allow_nan=False` : NaN et Infinity ne sont pas du JSON. Les accepter produirait
+    # une empreinte calculable côté UHB et refusée côté UH (``_action_digest`` rend
+    # "") ; un refus net ici vaut mieux qu'un accord signé sur du non-JSON.
+    blob = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalCheck:
+    """The answer — and why — with a boolean face.
+
+    ``if not consume_approval(...)`` keeps meaning what it always meant, so a caller
+    that only wants the verdict cannot accidentally treat a refusal as a pass while a
+    caller that needs the reason (the 409) can read it.
+    """
+
+    ok: bool
+    reason: str = ""
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+class ApprovalCheckFailed(RuntimeError):
+    """The verifier itself failed. Nothing runs, and the client is told which gate.
+
+    Distinct d'un refus métier : un nonce qui ne correspond pas est un `409`, une
+    empreinte qu'on ne peut ni calculer ni lire est une panne du serveur. Les deux
+    refusent l'exécution ; seul le premier est la faute de l'appelant.
+    """
+
+
+#: Une empreinte de `approval_digest` : sha256 en hexadécimal minuscule, et rien d'autre.
+_DIGEST_LENGTH = 64
+_DIGEST_ALPHABET = frozenset("0123456789abcdef")
+
+
+def _checked_digest(value: object) -> str:
+    """Validate a digest, or refuse: an unusable fingerprint is not an approval."""
+    if not isinstance(value, str) or len(value) != _DIGEST_LENGTH:
+        raise ApprovalCheckFailed("the approval digest is not a sha256 fingerprint")
+    lowered = value.lower()
+    if not set(lowered) <= _DIGEST_ALPHABET:
+        raise ApprovalCheckFailed("the approval digest is not hexadecimal")
+    return lowered
+
+
+def _verify_digest(
+    tool: str,
+    params: Mapping[str, Any] | None,
+    *,
+    cwd: str | None,
+    mode: str | None,
+) -> str:
+    """Compute the digest of the action about to run, fail-closed on any doubt.
+
+    Une exception du vérificateur, une valeur illisible : dans les deux cas rien ne
+    s'exécute. Le détail reste dans le journal, jamais dans la réponse — une traceback
+    envoyée au client est une fuite, et une connexion coupée est un refus illisible.
+    """
+    try:
+        return _checked_digest(approval_digest(tool, params, cwd=cwd, mode=mode))
+    except ApprovalCheckFailed:
+        raise
+    except Exception as exc:  # the verifier may fail in any way
+        raise ApprovalCheckFailed(f"the approval verifier raised {exc.__class__.__name__}") from exc
+
+
+def issue_approval(
+    tool: str,
+    params: Mapping[str, Any] | None = None,
+    ttl: float = APPROVAL_TTL,
+    *,
+    cwd: str | None = None,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Mint a single-use approval for one tool call, on one body."""
+    digest = _verify_digest(tool, params, cwd=cwd, mode=mode)
     nonce = secrets.token_urlsafe(24)
     with _APPROVALS_LOCK:
         _purge_expired()
-        _APPROVALS[nonce] = (time.monotonic() + max(1.0, ttl), tool)
-    return {"approval_id": nonce, "tool": tool, "expires_in": max(1.0, ttl)}
+        _APPROVALS[nonce] = (time.monotonic() + max(1.0, ttl), tool, digest)
+    return {
+        "approval_id": nonce,
+        "tool": tool,
+        # The prefix is enough for a human reading a log; the full digest stays server-side.
+        "digest": digest[:12],
+        "expires_in": max(1.0, ttl),
+    }
 
 
-def consume_approval(nonce: str, tool: str) -> bool:
-    """True once per nonce, and only for the tool it was minted for.
+def consume_approval(
+    nonce: str,
+    tool: str,
+    params: Mapping[str, Any] | None = None,
+    *,
+    cwd: str | None = None,
+    mode: str | None = None,
+) -> ApprovalCheck:
+    """True once per nonce, and only for the action it was minted for.
 
-    Consumed even when the answer is no: a nonce that could be retried after a
-    refusal is a permission that outlives the decision.
+    Consumed even when the answer is no: a nonce that could be retried after a refusal
+    is a permission that outlives the decision. The order matters — expiry, then tool,
+    then digest — because each refusal says something different to the interface.
     """
     if not nonce:
-        return False
+        return ApprovalCheck(False, "unknown_nonce")
+    # Pop first, purge nowhere: `_purge_expired` at mint would have removed an expired
+    # entry before we could tell "expired" from "never existed", and the interface needs
+    # the difference (ask again vs nothing to ask). Memory stays bounded because each
+    # mint purges.
     with _APPROVALS_LOCK:
-        _purge_expired()
         entry = _APPROVALS.pop(nonce, None)
     if entry is None:
-        return False
-    expiry, minted_for = entry
+        return ApprovalCheck(False, "unknown_nonce")
+    expiry, minted_for, digest = entry
     if expiry < time.monotonic():
-        return False
-    return minted_for == tool
+        return ApprovalCheck(False, "expired")
+    if minted_for != tool:
+        return ApprovalCheck(False, "tool_mismatch")
+    # E1b : l'empreinte stockée ET celle recalculée passent le même contrôle. Un
+    # vérificateur qui lève, ou qui rend une valeur inutilisable, remonte en
+    # ApprovalCheckFailed — jamais un accord par défaut, jamais un `compare_digest`
+    # sur un objet qui n'est pas une chaîne (ce qui levait un TypeError hors réponse).
+    stored = _checked_digest(digest)
+    expected = _verify_digest(tool, params, cwd=cwd, mode=mode)
+    if not hmac.compare_digest(stored, expected):
+        return ApprovalCheck(False, "params_mismatch")
+    return ApprovalCheck(True)
 
 
 def _purge_expired() -> None:
     now = time.monotonic()
-    for nonce in [key for key, (expiry, _tool) in _APPROVALS.items() if expiry < now]:
+    for nonce in [key for key, (expiry, _tool, _digest) in _APPROVALS.items() if expiry < now]:
         _APPROVALS.pop(nonce, None)
 
 
@@ -643,6 +905,24 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[uhb] tools/execute refused ({status}): {reason} [mode={self.mode}]", flush=True)
         self._json(status, payload)
 
+    def _require_operator(self) -> bool:
+        """Fail-closed gate for the two routes that run code; False = already answered.
+
+        Placed before anything is minted or executed, so a refusal cannot leave a nonce
+        behind, and logged by code only — never with the header's value.
+        """
+        check = check_operator(self.headers.get(OPERATOR_TOKEN_HEADER))
+        if check.ok:
+            return True
+        print(f"[uhb] operator secret refused ({check.code}) [mode={self.mode}]", flush=True)
+        self._json(check.status, {"error": {
+            "message": check.message,
+            "type": "forbidden",
+            "code": check.code,
+            "header": OPERATOR_TOKEN_HEADER,
+        }})
+        return False
+
     def _tools_approvals(self, payload: dict[str, Any]) -> None:
         """Serve ``POST /tools/approvals``: mint the nonce a run must carry.
 
@@ -651,12 +931,33 @@ class Handler(BaseHTTPRequestHandler):
         the run it authorises — but without it ``/tools/execute`` refuses, so a
         client that skips the interface cannot execute anything.
         """
+        if not self._require_operator():
+            return
         tool = str(payload.get("tool") or "execute_code").strip() or "execute_code"
         if tool != "execute_code":
             self._json(400, {"error": {"message": "only execute_code needs an approval",
                                        "type": "invalid_request_error"}})
             return
-        self._json(200, issue_approval(tool))
+        params = payload.get("params")
+        if params is not None and not isinstance(params, dict):
+            self._json(400, {"error": {"message": "params must be an object",
+                                       "type": "invalid_request_error"}})
+            return
+        # L'empreinte est calculée ici, avec le répertoire et le mode qui serviront à
+        # l'exécution : un nonce minté dans un autre contexte ne vaudra rien là-bas.
+        try:
+            approval = issue_approval(tool, params, cwd=os.getcwd(), mode=self.mode)
+        except ApprovalCheckFailed as exc:
+            # E1b : le vérificateur a échoué au mint. Aucun nonce n'est créé, et le
+            # client reçoit un refus typé au lieu d'une connexion coupée.
+            print(f"[uhb] approval verifier failed at mint ({exc}) [mode={self.mode}]", flush=True)
+            reason = ("the approval could not be issued: the verifier failed and no "
+                      "nonce was created (approval_check_failed)")
+            self._json(500, {"error": {"message": reason, "type": "server_error",
+                                       "code": "approval_check_failed",
+                                       "tool": tool}})
+            return
+        self._json(200, approval)
 
     def _runs(self, payload: dict[str, Any]) -> None:
         """Serve ``POST /runs``: close a run, sweep the leftovers, restore a kept one.
@@ -715,7 +1016,13 @@ class Handler(BaseHTTPRequestHandler):
         approval nonce UHB minted and has not consumed yet: that is the check the
         interface cannot skip for us, since a body claiming ``approved: true``
         proves nothing.
+
+        Before all three: the operator's secret (P0-3A). It answers *who may ask*, which
+        is a different question from *what may run* — and a process that cannot hold the
+        secret cannot mint itself a nonce either.
         """
+        if not self._require_operator():
+            return
         code = payload.get("code")
         if not isinstance(code, str) or not code.strip():
             self._json(400, {"error": {"message": "code must be a non-empty string",
@@ -727,7 +1034,37 @@ class Handler(BaseHTTPRequestHandler):
                       f"--mode {requested} to execute on its behalf")
             self._refuse_tool(403, reason, {"error": {"message": reason, "type": "forbidden"}})
             return
-        if not consume_approval(str(payload.get("approval_id") or ""), "execute_code"):
+        try:
+            check = consume_approval(
+                str(payload.get("approval_id") or ""),
+                "execute_code",
+                # Le corps EXÉCUTÉ, et lui seul : `timeout` et `include_base64` sont
+                # l'enveloppe, pas l'action (T7).
+                {"code": code},
+                cwd=os.getcwd(),
+                mode=self.mode,
+            )
+        except ApprovalCheckFailed as exc:
+            # E1b : le nonce est déjà consommé (pop avant le calcul), donc un réessai ne
+            # peut pas contourner ce refus. Le détail reste dans le journal.
+            print(f"[uhb] approval verifier failed ({exc}) [mode={self.mode}]", flush=True)
+            reason = ("the approval could not be verified: nothing was executed "
+                      "(approval_check_failed); ask for the approval again")
+            self._refuse_tool(500, reason, {
+                "error": {"message": reason, "type": "server_error",
+                          "code": "approval_check_failed", "tool": "execute_code"}})
+            return
+        if not check.ok:
+            if check.reason == "params_mismatch":
+                reason = ("this approval was given for another snippet: an approval "
+                          "covers one action, not one tool — ask for it again")
+                self._refuse_tool(
+                    409,
+                    reason,
+                    {"error": {"message": reason, "type": "forbidden",
+                               "code": "approval_params_mismatch", "tool": "execute_code"}},
+                )
+                return
             reason = ("execute_code needs an approval: POST /tools/approvals first, "
                       "then send its approval_id with the code (single use, 120 s)")
             self._refuse_tool(
@@ -973,6 +1310,11 @@ def make_server(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> Threading
 def serve(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> None:
     server = make_server(port, host)
     print(f"uhb server on http://{host}:{port} (loopback by default)")
+    if not operator_secret():
+        # At startup, not at the first refusal: fail-closed is only fair if the way out
+        # is printed before it bites.
+        print("[uhb] execute_code will refuse every call until the operator secret exists.")
+        print(operator_token_hint(), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -168,8 +168,14 @@ def test_the_route_details_one_tool_and_refuses_a_mode_the_build_does_not_have()
     assert "execute_code" in missing["error"]["message"]
 
 
-def test_listing_is_not_a_permission() -> None:
+def test_listing_is_not_a_permission(monkeypatch: pytest.MonkeyPatch) -> None:
     """The exact defect this design forbids: reading the menu must not open a door."""
+    from uhb.entrypoints import server as server_module
+
+    # P0-3A : l'appelant légitime présente le secret opérateur, sinon ce test mesurerait
+    # la nouvelle serrure d'entrée au lieu de la porte que le mode tient fermée.
+    token = "operator-token-for-tests"
+    monkeypatch.setenv(server_module.OPERATOR_TOKEN_ENV, token)
     httpd, original = _server("chat")
     try:
         port = httpd.server_address[1]
@@ -181,7 +187,8 @@ def test_listing_is_not_a_permission() -> None:
         try:
             conn.request("POST", "/tools/execute",
                          body=json.dumps({"code": "print(1)", "mode": "dev"}).encode(),
-                         headers={"Content-Type": "application/json"})
+                         headers={"Content-Type": "application/json",
+                                  server_module.OPERATOR_TOKEN_HEADER: token})
             response = conn.getresponse()
             status = response.status
             body = json.loads(response.read().decode())
