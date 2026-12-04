@@ -19,6 +19,8 @@ Ce que ces tests fixent, et ce qu'ils ne prétendent pas fixer :
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -205,6 +207,33 @@ def test_the_hint_names_the_file_and_a_runnable_command(
 
     assert str(target) in hint, "le message doit nommer le fichier exact"
     assert "secrets.token_urlsafe" in hint, "et une commande qu'on peut copier-coller"
+
+
+def test_the_hint_survives_an_apostrophe_in_the_path(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Un profil nommé ``o'brien`` ne doit pas rendre la commande de réparation invalide.
+
+    Avant correctif, le chemin était injecté dans une chaîne brute ``Path(r'…')`` :
+    l'apostrophe la fermait, la commande *paraissait* valide et levait une SyntaxError au
+    moment où l'utilisateur s'en servait.
+    """
+    target = tmp_path / "o'brien" / "operator-token"
+    monkeypatch.delenv(server.OPERATOR_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(server.OPERATOR_TOKEN_FILE_ENV, str(target))
+
+    hint = server.operator_token_hint()
+    payload = hint.split('python -c "', 1)[1].rsplit('"', 1)[0]
+
+    compile(payload, "<hint>", "exec")  # lève SyntaxError avant le correctif
+    # Exécuté dans un processus séparé, comme le ferait la console de l'opérateur : le
+    # correctif ne vaut que si la commande *collée telle quelle* fonctionne.
+    subprocess.run([sys.executable, "-c", payload], check=True)
+
+    assert target.is_file(), "le fichier doit être créé exactement au chemin annoncé"
+    written = target.read_text(encoding="utf-8").strip()
+    assert written, "le secret écrit ne doit pas être vide"
+    assert server.operator_secret() == written, "et il doit être celui que le serveur lit"
 
 
 def test_starting_without_a_secret_prints_the_way_out(

@@ -138,10 +138,17 @@ def operator_secret() -> str:
 
 
 def operator_token_hint() -> str:
-    """The command that makes the failure reparable in one paste."""
+    """The command that makes the failure reparable in one paste.
+
+    Le chemin est injecté par ``repr``, jamais dans une chaîne brute : un profil nommé
+    ``o'brien`` produisait un chemin inséré entre ``r'…'``, où l'apostrophe fermait la
+    chaîne. La commande avait l'air valide et levait une SyntaxError à l'exécution —
+    c'est-à-dire au moment précis où l'utilisateur cherchait à se dépanner.
+    """
     path = operator_token_path()
     command = (
-        f'python -c "import pathlib,secrets; p=pathlib.Path(r\'{path}\'); '
+        'python -c "import pathlib,secrets; '
+        f"p=pathlib.Path({str(path)!r}); "
         "p.parent.mkdir(parents=True, exist_ok=True); "
         'p.write_text(secrets.token_urlsafe(32)+chr(10))"'
     )
@@ -234,7 +241,12 @@ def approval_digest(
         "mode": str(mode or ""),
         "policy": int(policy),
     }
-    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    # `allow_nan=False` : NaN et Infinity ne sont pas du JSON. Les accepter produirait
+    # une empreinte calculable côté UHB et refusée côté UH (``_action_digest`` rend
+    # "") ; un refus net ici vaut mieux qu'un accord signé sur du non-JSON.
+    blob = json.dumps(
+        payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+    )
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 

@@ -156,6 +156,44 @@ def test_the_digest_ignores_key_order_and_covers_the_context() -> None:
     )
 
 
+def test_nan_and_infinity_are_refused_at_mint(http_server: _Server) -> None:
+    """NaN et Infinity ne sont pas du JSON : aucun nonce n'est émis pour eux.
+
+    Sans ``allow_nan=False``, ``json.dumps`` les écrivait littéralement, l'empreinte était
+    calculable côté UHB et refusée côté UH (``_action_digest`` rend "") : les deux côtés ne
+    pouvaient plus s'accorder, et rien ne le disait.
+    """
+    http_server.serve_mode("dev")
+
+    for label, value in (("nan", float("nan")), ("infinity", float("inf"))):
+        status, data = http_server.post_unapproved(
+            "/tools/approvals",
+            {"tool": "execute_code", "params": {"code": "print(1)", "x": value}},
+        )
+        assert status == 500, (label, status, data)
+        assert data["error"]["code"] == "approval_check_failed", (label, data)
+        assert "approval_id" not in data, (label, data)
+
+
+def test_numeric_types_are_distinct_actions() -> None:
+    """``1``, ``1.0`` et ``True`` sont trois sérialisations : trois empreintes.
+
+    Le contrat est fixé ici pour ne pas dépendre d'un détail de ``json.dumps`` qu'une
+    version future pourrait changer sans que rien ne le remarque.
+    """
+    as_int = server.approval_digest("t", {"x": 1})
+    as_float = server.approval_digest("t", {"x": 1.0})
+    as_bool = server.approval_digest("t", {"x": True})
+
+    assert as_int != as_float, "1 et 1.0 ne doivent pas partager une empreinte"
+    assert as_int != as_bool, "1 et True ne doivent pas partager une empreinte"
+    assert as_float != as_bool
+
+    assert server.approval_digest("t", {"a": 1, "b": 2}) == server.approval_digest(
+        "t", {"b": 2, "a": 1}
+    ), "l'ordre des clés ne change pas l'empreinte"
+
+
 def test_the_digest_separates_two_codes() -> None:
     """Le corps exécuté est ce qui distingue deux actions : deux codes, deux empreintes.
 
