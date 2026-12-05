@@ -27,7 +27,7 @@ import html
 from pathlib import Path
 from typing import Any
 
-from ..core.contract import WIRE
+from ..core.contract import APPROVAL_POLICY, WIRE
 
 #: The manual ships next to the package: `uhb/docs/`. Resolved from the module,
 #: never from the current directory, so it works from any working tree.
@@ -432,6 +432,7 @@ def status_payload(
     providers: list[dict[str, Any]],
     modes: list[str],
     execute: dict[str, Any] | None = None,
+    approval_policy: int = APPROVAL_POLICY,
 ) -> dict[str, Any]:
     """``GET /status``: what the widget and any other control plane needs.
 
@@ -445,6 +446,10 @@ def status_payload(
         "connected": True,
         # P2-9 : UH lit ce bloc et refuse d'appeler les outils si la majeure diffère.
         "contract": dict(WIRE),
+        # P0-1a v2 : hors du contrat de fil, à côté plutôt que dedans — ajouter une clé
+        # à WIRE ferait d'un changement de politique une rupture de forme, et UH relit
+        # cette valeur à chaque émission de nonce.
+        "approval_policy": approval_policy,
         "version": version,
         "mode": mode,
         "harness": harness,

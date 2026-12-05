@@ -41,6 +41,7 @@ from uuid import uuid4
 
 from .. import __version__
 from ..adapters.hermes import HermesAdapter
+from ..core.contract import APPROVAL_POLICY
 from ..core.executor import Executor
 from ..core.health import Health
 from ..core.router import Router
@@ -83,10 +84,10 @@ POST_ROUTES = ("/v1/chat/completions", "/v1/messages", "/route", "/rag/reindex",
 #: the nonce, keeps it in memory, accepts it once, and forgets it on expiry. An
 #: interface can then only *carry* the operator's decision, never manufacture one.
 APPROVAL_TTL = 120.0
-#: Bumped when the *meaning* of an approval changes — a new field in the digest, a
-#: changed policy rule. Two peers of different versions then disagree on the digest
-#: instead of silently agreeing on the weaker reading.
-POLICY_VERSION = 1
+#: La version de politique vient du contrat, jamais d'une copie locale : deux numéros
+#: pourraient diverger, et le serveur annoncerait `1` en appliquant autre chose. L'alias
+#: garde le nom historique pour les appelants existants.
+POLICY_VERSION = APPROVAL_POLICY
 #: `{nonce: (expiry, tool, digest)}`. In memory on purpose: a restart asks again, and
 #: no permission decision is ever written to disk. The third element is what makes an
 #: approval cover *one action*: a nonce minted for `print(1)` cannot authorise anything
@@ -528,6 +529,7 @@ class Handler(BaseHTTPRequestHandler):
                 providers=providers_facts(Router.from_config()),
                 modes=sorted(load_modes()),
                 execute=execute_facts(),
+                approval_policy=APPROVAL_POLICY,
             ))
             return
         if path == "/runs":
