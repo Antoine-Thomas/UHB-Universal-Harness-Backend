@@ -22,6 +22,16 @@ from .types import (
     TaskContext,
 )
 
+#: La version de la politique d'approbation, et sa seule source.
+#:
+#: Elle monte quand le *sens* d'une approbation change : un champ de plus dans
+#: l'empreinte, une règle de politique modifiée. Deux pairs de versions différentes
+#: calculent alors des empreintes différentes au lieu de s'accorder silencieusement sur
+#: la lecture la plus faible. Elle vit ici, dans le contrat, parce que c'est la seule
+#: chose que UH et UHB partagent : un second numéro dans `server.py` pourrait annoncer
+#: `1` en appliquant autre chose.
+APPROVAL_POLICY = 1
+
 #: P2-9 — le contrat *de fil* entre UH et UHB, publié dans `GET /status`.
 #: Majeure = forme des réponses (une différence n'est pas négociable, UH refuse
 #: d'appeler les outils) ; mineure = champs ajoutés seulement.
