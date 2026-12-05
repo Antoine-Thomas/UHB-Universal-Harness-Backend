@@ -79,13 +79,13 @@ def vider_cache():
 class RequeteRecherche(BaseModel):
     question: str = Field(..., description="question en langage naturel")
     k: int = Field(5, ge=1, le=50)
-    source: str = Field(None, description="filtre : siyuan, skill, wiki, script_v4, wordpress")
+    source: str | None = Field(None, description="filtre : siyuan, skill, wiki, script_v4, wordpress")
     complet: bool = Field(False, description="renvoyer le fragment entier au lieu d'un extrait")
 
 
 class RequeteEmbeddings(BaseModel):
     input: str | list[str] = Field(..., description="texte ou liste de textes")
-    model: str = Field(None, description="ignore, present pour la compatibilite OpenAI")
+    model: str | None = Field(None, description="ignore, present pour la compatibilite OpenAI")
     prefix: str = Field("query: ", description="prefixe e5 : « query: » (question) ou « passage: » (document)")
 
 
