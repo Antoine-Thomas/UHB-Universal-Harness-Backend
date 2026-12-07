@@ -88,12 +88,24 @@ APPROVAL_TTL = 120.0
 #: pourraient diverger, et le serveur annoncerait `1` en appliquant autre chose. L'alias
 #: garde le nom historique pour les appelants existants.
 POLICY_VERSION = APPROVAL_POLICY
-#: `{nonce: (expiry, tool, digest)}`. In memory on purpose: a restart asks again, and
-#: no permission decision is ever written to disk. The third element is what makes an
-#: approval cover *one action*: a nonce minted for `print(1)` cannot authorise anything
-#: else, which is the hole measured on 2026-12-02.
-_APPROVALS: dict[str, tuple[float, str, str]] = {}
+#: `{nonce: _Pending}`. In memory on purpose: a restart asks again, and no permission
+#: decision is ever written to disk. The payload hash is what makes an approval cover
+#: *one action*: a nonce minted for `print(1)` cannot authorise anything else, which is
+#: the hole measured on 2026-12-02. The target path and state are what make it cover
+#: *one state of the world* (G54): an approval for a file that has since changed is a
+#: permission over a world that no longer exists.
+_APPROVALS: dict[str, _Pending] = {}
+#: `{nonce: échéance d'origine}` des approbations invalidées. Deux scalaires seulement :
+#: un tombstone n'a pas à savoir pourquoi il existe, la ligne de journal d'invalidation
+#: l'a déjà dit, et un refus qui se rejoue ne doit pas pouvoir le reconstituer.
+#: Aucune éviction en nombre : la borne est l'échéance, sinon une nonce invalidée
+#: redeviendrait « inconnue » avant l'heure et la distinction serait perdue.
+_TOMBSTONES: dict[str, float] = {}
 _APPROVALS_LOCK = threading.Lock()
+#: 256, arbitré par l'opérateur : constante de module, sans variable d'environnement ni
+#: entrée de configuration. Au-delà on refuse une NOUVELLE approbation ; on n'évince
+#: jamais une nonce vivante pour faire de la place.
+MAX_PENDING = 256
 
 # --- the operator's secret -------------------------------------------------
 #: A secret the *operator* creates, distinct from the shutdown token on purpose: being
@@ -227,6 +239,7 @@ def approval_digest(
     cwd: str | None = None,
     mode: str | None = None,
     policy: int = POLICY_VERSION,
+    target: Mapping[str, str] | None = None,
 ) -> str:
     """The fingerprint of one action: what it is, and the context it would run in.
 
@@ -242,6 +255,16 @@ def approval_digest(
         "mode": str(mode or ""),
         "policy": int(policy),
     }
+    if target is not None:
+        # G54 : la cible est liée par son CHEMIN et son ÉTAT, ensemble. Le chemin seul ne
+        # suffit pas (deux fichiers de même contenu partageraient une empreinte) et l'état
+        # seul non plus (on pourrait approuver A pour exécuter B). La clé est ABSENTE quand
+        # aucune cible n'est déclarée : une clé vide changerait les octets, donc toutes les
+        # empreintes historiques (vecteurs a38600d0… et 1d346a09…).
+        payload["target"] = {
+            "path": str(target.get("path", "")),
+            "state": str(target.get("state", "")),
+        }
     # `allow_nan=False` : NaN et Infinity ne sont pas du JSON. Les accepter produirait
     # une empreinte calculable côté UHB et refusée côté UH (``_action_digest`` rend
     # "") ; un refus net ici vaut mieux qu'un accord signé sur du non-JSON.
@@ -262,6 +285,14 @@ class ApprovalCheck:
 
     ok: bool
     reason: str = ""
+    #: Diagnostic du refus. Va au JOURNAL, jamais au corps HTTP (spec G54 §5) : le client
+    #: ne reçoit que le code, la distinction `path` / `state` reste côté serveur.
+    detail: str = ""
+    expected_state: str = ""
+    observed_state: str = ""
+    target_path: str = ""
+    cwd: str = ""
+    invalidated: int = 0
 
     def __bool__(self) -> bool:
         return self.ok
@@ -291,12 +322,144 @@ def _checked_digest(value: object) -> str:
     return lowered
 
 
+class ApprovalRefused(RuntimeError):
+    """Un refus du MINT : la requête est comprise et rejetée, ce n'est pas une panne.
+
+    Porte son statut et son code pour que le gestionnaire HTTP n'ait pas à deviner, et
+    pour qu'un refus d'approbation ne se confonde jamais avec un 500 de vérificateur.
+    """
+
+    def __init__(self, status: int, code: str, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+#: Un état de cible est une VALEUR ÉTIQUETÉE, jamais un hash nu : « absent » n'est pas
+#: « aucun contrôle », c'est un état qui doit rester égal à lui-même. Un fichier qui
+#: apparaît entre l'approbation et l'exécution est un changement d'état.
+TARGET_ABSENT = "absent"
+TARGET_HASH_PREFIX = "sha256:"
+
+
+class _UnstableRead(RuntimeError):
+    """Le fichier a changé d'identité pendant qu'on le lisait."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Pending:
+    """Une approbation minta, et l'état du monde contre lequel elle l'a été."""
+
+    expiry: float
+    tool: str
+    payload_hash: str
+    target_path: str | None = None
+    target_state: str | None = None
+
+
+def _canonical_target_path(target_path: str, cwd: str | None) -> str:
+    """Le chemin canonique d'une cible : joint à `cwd`, résolu, normalisé.
+
+    `realpath` résout les liens, `normcase` normalise casse et séparateurs là où le
+    système en a (Windows). Calculé ici, jamais laissé à `_canonical` : son heuristique
+    ne reconnaît que les chemins Windows absolus et laisserait un chemin POSIX verbatim.
+    """
+    base = cwd or os.getcwd()
+    joined = target_path if os.path.isabs(target_path) else os.path.join(base, target_path)
+    return os.path.normcase(os.path.realpath(joined))
+
+
+def _inside(path: str, root: str) -> bool:
+    """Vrai si `path` est `root` ou vit dessous. `commonpath` lève sur deux volumes."""
+    try:
+        return os.path.commonpath([path, root]) == root
+    except ValueError:
+        return False
+
+
+def _hash_open_target(path: str) -> str:
+    """SHA-256 du contenu d'UN descripteur, en détectant une lecture instable.
+
+    L'identité (dev, ino, taille, mtime_ns) encadre la lecture : elle sert à savoir si
+    l'on a lu un fichier stable, jamais à établir l'identité du contenu — la preuve, c'est
+    le SHA-256. Ce que ceci ne voit pas, et qu'aucun verrou ne peut voir : une écriture
+    suivie d'un retour à l'identité initiale, ou un rename atomique après le dernier
+    fstat. Le point de linéarisation est le second fstat, borné par le premier.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags | nofollow)
+    except OSError:
+        if not nofollow:
+            raise
+        # Plateforme sans O_NOFOLLOW (Windows) : l'islink() de `_capture_target` est la
+        # seule réduction de fenêtre disponible, et elle n'est pas atomique.
+        fd = os.open(path, flags)
+    try:
+        before = os.fstat(fd)
+        digest = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1 << 20)
+            if not chunk:
+                break
+            digest.update(chunk)
+        after = os.fstat(fd)
+    finally:
+        os.close(fd)
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_size,
+        after.st_mtime_ns,
+    ):
+        raise _UnstableRead("the target changed while it was read")
+    return TARGET_HASH_PREFIX + digest.hexdigest()
+
+
+def _capture_target(target_path: str, cwd: str | None) -> tuple[str, str]:
+    """Chemin canonique et état d'une cible. Une seule reprise, puis refus fail-closed."""
+    text = target_path.strip()
+    if not text:
+        raise ApprovalRefused(400, "invalid_request", "target_path must be a non-empty string")
+    if not os.path.isabs(text):
+        # F2 : un chemin relatif se résoudrait contre le cwd du serveur alors que l'extrait
+        # tourne dans le dossier du run — deux fichiers différents pour une même écriture.
+        raise ApprovalRefused(400, "invalid_request", "target_path must be an absolute path")
+    base = cwd or os.getcwd()
+    joined = text  # absolu depuis la garde F2 ci-dessus
+    if os.name == "nt" and os.path.islink(joined):
+        raise ApprovalRefused(400, "invalid_request", "target_path names a symlink")
+    canonical = _canonical_target_path(text, cwd)
+    root = os.path.normcase(os.path.realpath(base))
+    if not _inside(canonical, root):
+        raise ApprovalRefused(
+            403, "target_outside_workspace", "target_path is outside the workspace this server serves"
+        )
+    if os.path.isdir(canonical):
+        raise ApprovalRefused(400, "invalid_request", "target_path names a directory")
+    for attempt in (1, 2):
+        try:
+            return canonical, _hash_open_target(canonical)
+        except FileNotFoundError:
+            # Absent n'est pas « pas de contrôle » : c'est un état, qui devra rester égal.
+            return canonical, TARGET_ABSENT
+        except (_UnstableRead, OSError):
+            if attempt == 2:
+                raise ApprovalRefused(
+                    409, "target_unreadable", "the target could not be read coherently"
+                ) from None
+    raise ApprovalRefused(409, "target_unreadable", "the target could not be read coherently")
+
+
 def _verify_digest(
     tool: str,
     params: Mapping[str, Any] | None,
     *,
     cwd: str | None,
     mode: str | None,
+    target: Mapping[str, str] | None = None,
 ) -> str:
     """Compute the digest of the action about to run, fail-closed on any doubt.
 
@@ -305,7 +468,7 @@ def _verify_digest(
     envoyée au client est une fuite, et une connexion coupée est un refus illisible.
     """
     try:
-        return _checked_digest(approval_digest(tool, params, cwd=cwd, mode=mode))
+        return _checked_digest(approval_digest(tool, params, cwd=cwd, mode=mode, target=target))
     except ApprovalCheckFailed:
         raise
     except Exception as exc:  # the verifier may fail in any way
@@ -319,19 +482,44 @@ def issue_approval(
     *,
     cwd: str | None = None,
     mode: str | None = None,
+    target_path: str | None = None,
 ) -> dict[str, Any]:
-    """Mint a single-use approval for one tool call, on one body."""
-    digest = _verify_digest(tool, params, cwd=cwd, mode=mode)
+    """Mint a single-use approval for one tool call, on one body and one target state.
+
+    La capture de la cible se fait AVANT le verrou : c'est de l'E/S, elle n'a rien à
+    faire sous `_APPROVALS_LOCK`. La réponse porte `target` en clair (`null` sans cible) :
+    c'est la seule preuve, côté client, que le binding a été accepté — un serveur plus
+    ancien ignore `target_path` en silence, et l'interface doit pouvoir le voir.
+    """
+    target: dict[str, str] | None = None
+    if target_path is not None:
+        canonical, state = _capture_target(target_path, cwd)
+        target = {"path": canonical, "state": state}
+    digest = _verify_digest(tool, params, cwd=cwd, mode=mode, target=target)
     nonce = secrets.token_urlsafe(24)
     with _APPROVALS_LOCK:
-        _purge_expired()
-        _APPROVALS[nonce] = (time.monotonic() + max(1.0, ttl), tool, digest)
+        now = time.monotonic()
+        _purge_expired(now)
+        if len(_APPROVALS) >= MAX_PENDING:
+            raise ApprovalRefused(
+                503,
+                "approval_capacity",
+                "too many approvals are pending: use or let expire the ones you have, then ask again",
+            )
+        _APPROVALS[nonce] = _Pending(
+            expiry=now + max(1.0, ttl),
+            tool=tool,
+            payload_hash=digest,
+            target_path=target["path"] if target else None,
+            target_state=target["state"] if target else None,
+        )
     return {
         "approval_id": nonce,
         "tool": tool,
         # The prefix is enough for a human reading a log; the full digest stays server-side.
         "digest": digest[:12],
         "expires_in": max(1.0, ttl),
+        "target": target,
     }
 
 
@@ -342,43 +530,155 @@ def consume_approval(
     *,
     cwd: str | None = None,
     mode: str | None = None,
+    target_path: str | None = None,
 ) -> ApprovalCheck:
-    """True once per nonce, and only for the action it was minted for.
+    """True once per nonce, and only for the action — and the world — it was minted for.
 
     Consumed even when the answer is no: a nonce that could be retried after a refusal
-    is a permission that outlives the decision. The order matters — expiry, then tool,
-    then digest — because each refusal says something different to the interface.
+    is a permission that outlives the decision. Ordre imposé (spec G54 §5) : expiration,
+    puis outil, puis CIBLE, puis empreinte — la cible avant l'empreinte, parce que
+    l'empreinte contient la cible : l'ordre inverse dirait « redemande » là où il faut
+    dire « refais le plan ».
+
+    Toutes les comparaisons qui suivent le verrou sont PURES : la capture de la cible et
+    le calcul d'empreinte ont eu lieu avant. C'est ce qui permet de tenir le verrou de la
+    purge jusqu'à l'invalidation sans jamais faire d'E/S dessous.
     """
     if not nonce:
         return ApprovalCheck(False, "unknown_nonce")
-    # Pop first, purge nowhere: `_purge_expired` at mint would have removed an expired
-    # entry before we could tell "expired" from "never existed", and the interface needs
-    # the difference (ask again vs nothing to ask). Memory stays bounded because each
-    # mint purges.
+    # Chemin rapide : une nonce que personne n'a mintée ne coûte aucune lecture de fichier.
+    # Une nonce expirée mais pas encore purgée est toujours présente, donc elle suit le
+    # chemin complet et rend « expired », pas « inconnue ».
     with _APPROVALS_LOCK:
-        entry = _APPROVALS.pop(nonce, None)
-    if entry is None:
+        known = nonce in _APPROVALS or nonce in _TOMBSTONES
+    if not known:
         return ApprovalCheck(False, "unknown_nonce")
-    expiry, minted_for, digest = entry
-    if expiry < time.monotonic():
-        return ApprovalCheck(False, "expired")
-    if minted_for != tool:
-        return ApprovalCheck(False, "tool_mismatch")
-    # E1b : l'empreinte stockée ET celle recalculée passent le même contrôle. Un
-    # vérificateur qui lève, ou qui rend une valeur inutilisable, remonte en
-    # ApprovalCheckFailed — jamais un accord par défaut, jamais un `compare_digest`
-    # sur un objet qui n'est pas une chaîne (ce qui levait un TypeError hors réponse).
-    stored = _checked_digest(digest)
-    expected = _verify_digest(tool, params, cwd=cwd, mode=mode)
-    if not hmac.compare_digest(stored, expected):
-        return ApprovalCheck(False, "params_mismatch")
-    return ApprovalCheck(True)
+    target: dict[str, str] | None = None
+    if target_path is not None:
+        try:
+            canonical, state = _capture_target(target_path, cwd)
+        except ApprovalRefused as exc:
+            # Cible illisible : le nonce est brûlé, personne d'autre n'est invalidé.
+            with _APPROVALS_LOCK:
+                _APPROVALS.pop(nonce, None)
+            return ApprovalCheck(False, "target_unreadable", detail=exc.code)
+        target = {"path": canonical, "state": state}
+    try:
+        expected = _verify_digest(tool, params, cwd=cwd, mode=mode, target=target)
+    except ApprovalCheckFailed:
+        # Un vérificateur qui lève brûle la nonce : c'est la garantie « nonce brûlé au
+        # refus », elle vaut aussi quand la panne est du côté du serveur.
+        with _APPROVALS_LOCK:
+            _APPROVALS.pop(nonce, None)
+        raise
+
+    with _APPROVALS_LOCK:
+        now = time.monotonic()
+        # Capture AVANT la purge : une nonce pending expirée doit rendre « expired » de
+        # façon déterministe, et non dépendre d'un mint qui aurait purgé l'entrée avant
+        # nous (uhb/tests/test_approval_binding.py:105 épingle cette raison).
+        expired_pending = {name for name, pending in _APPROVALS.items() if pending.expiry < now}
+        _purge_expired(now)
+        entry = _APPROVALS.pop(nonce, None)
+        tombstone = _TOMBSTONES.pop(nonce, None)
+        if tombstone is not None:
+            return ApprovalCheck(
+                False,
+                "target_state_changed",
+                detail="invalidated",
+                observed_state=target["state"] if target else "",
+                target_path=target["path"] if target else "",
+                cwd=cwd or "",
+            )
+        if entry is None:
+            return ApprovalCheck(False, "expired" if nonce in expired_pending else "unknown_nonce")
+        if entry.expiry < now:
+            return ApprovalCheck(False, "expired")
+        if entry.tool != tool:
+            return ApprovalCheck(False, "tool_mismatch")
+        # --- cible AVANT l'empreinte -------------------------------------
+        requested_path = target["path"] if target else None
+        requested_state = target["state"] if target else None
+        if entry.target_path != requested_path:
+            # D2 (ii) : la demande n'est pas celle qui a été approuvée. La nonce est brûlée
+            # et tombstonée, RIEN d'autre n'est invalidé — sinon quiconque possède une nonce
+            # viderait la file d'approbations de l'opérateur en nommant un autre fichier.
+            _TOMBSTONES[nonce] = entry.expiry
+            return ApprovalCheck(
+                False,
+                "target_state_changed",
+                detail="path",
+                expected_state=entry.target_state or "",
+                observed_state=requested_state or "",
+                target_path=requested_path or entry.target_path or "",
+                cwd=cwd or "",
+            )
+        if entry.target_state != requested_state:
+            # D2 (i) : le chemin est le même, le monde a bougé. Invalidation globale, sous
+            # CE verrou : aucun mint ne peut s'insérer entre le pop et le vidage.
+            invalidated = _invalidate_all()
+            _TOMBSTONES[nonce] = entry.expiry
+            print(
+                "[uhb] approval invalidated — expected={expected} observed={observed} "
+                "path={path} cwd={cwd} invalidated={count} reason=target_state_changed "
+                "detail=state".format(
+                    expected=entry.target_state or "",
+                    observed=requested_state or "",
+                    path=entry.target_path or "",
+                    cwd=cwd or "",
+                    count=invalidated,
+                ),
+                flush=True,
+            )
+            return ApprovalCheck(
+                False,
+                "target_state_changed",
+                detail="state",
+                expected_state=entry.target_state or "",
+                observed_state=requested_state or "",
+                target_path=entry.target_path or "",
+                cwd=cwd or "",
+                invalidated=invalidated,
+            )
+        # E1b : l'empreinte stockée ET celle recalculée passent le même contrôle. Un
+        # vérificateur qui lève, ou qui rend une valeur inutilisable, remonte en
+        # ApprovalCheckFailed — jamais un accord par défaut, jamais un `compare_digest`
+        # sur un objet qui n'est pas une chaîne (ce qui levait un TypeError hors réponse).
+        stored = _checked_digest(entry.payload_hash)
+        if not hmac.compare_digest(stored, expected):
+            return ApprovalCheck(False, "params_mismatch")
+        return ApprovalCheck(True)
 
 
-def _purge_expired() -> None:
-    now = time.monotonic()
-    for nonce in [key for key, (expiry, _tool, _digest) in _APPROVALS.items() if expiry < now]:
+def _purge_expired(now: float | None = None) -> None:
+    """Retire les pending ET les tombstones échus, avec UNE SEULE référence temporelle.
+
+    Appelée sous `_APPROVALS_LOCK` (mint et consommation) : elle ne prend pas le verrou
+    elle-même, un `threading.Lock` n'étant pas réentrant. La borne des tombstones est leur
+    échéance d'origine, jamais un plafond en nombre : une nonce invalidée reste donc
+    identifiable comme telle jusqu'à l'heure qu'elle aurait eue de toute façon.
+    """
+    moment = time.monotonic() if now is None else now
+    for nonce in [name for name, pending in _APPROVALS.items() if pending.expiry < moment]:
         _APPROVALS.pop(nonce, None)
+    for nonce in [name for name, expiry in _TOMBSTONES.items() if expiry < moment]:
+        _TOMBSTONES.pop(nonce, None)
+
+
+def _invalidate_all() -> int:
+    """Déplace TOUS les pending vers les tombstones, et rend le nombre déplacé.
+
+    Appelée sous `_APPROVALS_LOCK`, depuis la branche qui vient de constater qu'un état
+    de cible a bougé : chaque approbation en attente portait sur un monde qui n'existe
+    plus. Le déni de service est assumé et documenté (spec §10, L4) : une seule détection
+    vide la file, c'est le prix d'un état partagé cohérent.
+    """
+    moved = 0
+    for nonce, pending in list(_APPROVALS.items()):
+        _TOMBSTONES[nonce] = pending.expiry
+        moved += 1
+    _APPROVALS.clear()
+    return moved
 
 
 #: The implementations behind `POST /tools/<name>`. One table, so the catalogue and
@@ -945,10 +1245,35 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"error": {"message": "params must be an object",
                                        "type": "invalid_request_error"}})
             return
+        target_path = payload.get("target_path")
+        if target_path is not None and not isinstance(target_path, str):
+            # Une cible mal typée est refusée, jamais ignorée : ignorer `target_path`
+            # silencieusement reviendrait à m'intéresser sans vérifier.
+            self._json(400, {"error": {"message": "target_path must be a string",
+                                       "type": "invalid_request_error"}})
+            return
+        if target_path is not None and not os.path.isabs(target_path):
+            # F2 : le mint résout le relatif contre le cwd du serveur, l'exécution tourne
+            # dans le dossier du run. Deux résolutions pour une même écriture, donc refus.
+            self._json(400, {"error": {"message": "target_path must be an absolute path",
+                                       "type": "invalid_request_error"}})
+            return
         # L'empreinte est calculée ici, avec le répertoire et le mode qui serviront à
         # l'exécution : un nonce minté dans un autre contexte ne vaudra rien là-bas.
         try:
-            approval = issue_approval(tool, params, cwd=os.getcwd(), mode=self.mode)
+            approval = issue_approval(
+                tool, params, cwd=os.getcwd(), mode=self.mode, target_path=target_path
+            )
+        except ApprovalRefused as exc:
+            # Un refus du mint est un refus : statut et code viennent de l'exception,
+            # jamais d'une devinette du gestionnaire. Le détail (chemin, état) reste au
+            # journal, le message au client n'en porte rien.
+            print(f"[uhb] approvals refused ({exc.status} {exc.code}) [mode={self.mode}]", flush=True)
+            self._json(exc.status, {"error": {"message": exc.message,
+                                              "type": "forbidden" if exc.status != 400 else "invalid_request_error",
+                                              "code": exc.code,
+                                              "tool": tool}})
+            return
         except ApprovalCheckFailed as exc:
             # E1b : le vérificateur a échoué au mint. Aucun nonce n'est créé, et le
             # client reçoit un refus typé au lieu d'une connexion coupée.
@@ -1036,6 +1361,15 @@ class Handler(BaseHTTPRequestHandler):
                       f"--mode {requested} to execute on its behalf")
             self._refuse_tool(403, reason, {"error": {"message": reason, "type": "forbidden"}})
             return
+        target_path = payload.get("target_path")
+        if target_path is not None and not isinstance(target_path, str):
+            self._json(400, {"error": {"message": "target_path must be a string",
+                                       "type": "invalid_request_error"}})
+            return
+        if target_path is not None and not os.path.isabs(target_path):
+            self._json(400, {"error": {"message": "target_path must be an absolute path",
+                                       "type": "invalid_request_error"}})
+            return
         try:
             check = consume_approval(
                 str(payload.get("approval_id") or ""),
@@ -1045,6 +1379,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"code": code},
                 cwd=os.getcwd(),
                 mode=self.mode,
+                target_path=target_path,
             )
         except ApprovalCheckFailed as exc:
             # E1b : le nonce est déjà consommé (pop avant le calcul), donc un réessai ne
@@ -1057,14 +1392,45 @@ class Handler(BaseHTTPRequestHandler):
                           "code": "approval_check_failed", "tool": "execute_code"}})
             return
         if not check.ok:
-            if check.reason == "params_mismatch":
-                reason = ("this approval was given for another snippet: an approval "
-                          "covers one action, not one tool — ask for it again")
+            # Les deux branches G54 passent AVANT le repli générique : sans elles, un écart
+            # de cible sortirait en 403 « aucune approbation envoyée », ce qui est faux et
+            # enverrait le modèle redemander au lieu de refaire un plan (spec §5).
+            if check.reason == "target_state_changed":
+                print(
+                    f"[uhb] tools/execute refused (409 target_state_changed "
+                    f"detail={check.detail}) [mode={self.mode}]",
+                    flush=True,
+                )
+                reason = ("this approval was given for a target that has changed since: "
+                          "plan the action again, then ask for a new approval")
                 self._refuse_tool(
                     409,
                     reason,
                     {"error": {"message": reason, "type": "forbidden",
-                               "code": "approval_params_mismatch", "tool": "execute_code"}},
+                               "code": "target_state_changed", "tool": "execute_code"}},
+                )
+                return
+            if check.reason == "target_unreadable":
+                reason = ("the target of this action could not be read coherently: nothing "
+                          "was executed — check that the file is stable, then ask again")
+                self._refuse_tool(
+                    409,
+                    reason,
+                    {"error": {"message": reason, "type": "forbidden",
+                               "code": "target_unreadable", "tool": "execute_code"}},
+                )
+                return
+            if check.reason == "params_mismatch":
+                reason = ("this approval was given for another snippet: an approval "
+                          "covers one action, not one tool — ask for it again")
+                # G54 : le code filaire devient `canonical_payload_drift` (payload qui a
+                # dérivé, ré-approbable sans nouveau plan). UH connaît les deux, il est
+                # livré avant ce lot.
+                self._refuse_tool(
+                    409,
+                    reason,
+                    {"error": {"message": reason, "type": "forbidden",
+                               "code": "canonical_payload_drift", "tool": "execute_code"}},
                 )
                 return
             reason = ("execute_code needs an approval: POST /tools/approvals first, "

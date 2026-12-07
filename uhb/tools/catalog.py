@@ -95,6 +95,16 @@ EXECUTE_CODE = ToolSpec(
                 "description": "Return produced images inline as data URLs instead of paths only.",
                 "default": False,
             },
+            "target_path": {
+                "type": "string",
+                "description": (
+                    "The file this snippet depends on, typically an input file it reads. "
+                    "Provide its absolute path. The approval covers that file's CONTENT at "
+                    "the moment it was granted: if the file changes before the run, the "
+                    "run is refused and must be approved again. It is a promise about what "
+                    "you depend on, not a sandbox — the code is not confined to that file."
+                ),
+            },
             "expect": {
                 "type": "object",
                 "description": (

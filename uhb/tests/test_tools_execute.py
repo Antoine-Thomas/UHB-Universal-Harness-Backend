@@ -680,7 +680,9 @@ def test_an_expired_approval_is_refused(http_server: _Server) -> None:
         "execute_code", {"code": "print('late')"}, cwd=os.getcwd(), mode="dev"
     )
     # Trois éléments depuis P0-1 : (expiration, outil, empreinte de l'action).
-    http_server._module._APPROVALS[stale] = (time.monotonic() - 1.0, "execute_code", digest)
+    http_server._module._APPROVALS[stale] = http_server._module._Pending(
+        expiry=time.monotonic() - 1.0, tool="execute_code", payload_hash=digest
+    )
 
     status, data = http_server.post_unapproved(
         "/tools/execute", {"code": "print('late')", "approval_id": stale}
@@ -705,7 +707,10 @@ def test_an_approval_for_another_code_is_refused_with_409(http_server: _Server) 
     )
 
     assert status == 409, data
-    assert data["error"]["code"] == "approval_params_mismatch"
+    # G54 : le code filaire devient `canonical_payload_drift` — l'empreinte a dérivé,
+    # c'est ré-approbable sans refaire de plan. `approval_params_mismatch` reste dans la
+    # table d'UH pour les serveurs antérieurs à ce lot.
+    assert data["error"]["code"] == "canonical_payload_drift"
     assert data["error"]["type"] == "forbidden"
 
 
