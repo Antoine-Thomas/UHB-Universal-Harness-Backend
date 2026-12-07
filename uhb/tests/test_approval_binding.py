@@ -97,7 +97,9 @@ def test_an_unknown_nonce_is_refused() -> None:
 def test_an_expired_nonce_is_refused_even_with_the_right_code() -> None:
     nonce = mint("print(1)")["approval_id"]
     tool, digest = "execute_code", server.approval_digest("execute_code", {"code": "print(1)"})
-    server._APPROVALS[nonce] = (time.monotonic() - 1.0, tool, digest)
+    server._APPROVALS[nonce] = server._Pending(
+        expiry=time.monotonic() - 1.0, tool=tool, payload_hash=digest
+    )
 
     check = server.consume_approval(nonce, "execute_code", {"code": "print(1)"})
 
