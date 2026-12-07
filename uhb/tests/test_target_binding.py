@@ -724,9 +724,20 @@ def test_the_digest_without_a_target_is_the_historical_one() -> None:
 
 
 def test_the_digest_with_an_action_is_the_historical_one() -> None:
-    assert server.approval_digest("t", {"x": 1}, cwd="C:/w", mode="dev") == (
+    """Le vecteur dépend de la plateforme, et les deux littéraux sont figés.
+
+    `_canonical` ne normalise un chemin Windows que si `os.name == "nt"` : sous POSIX,
+    `cwd="C:/w"` reste verbatim, donc le blob — et l'empreinte — diffèrent. Épingler un
+    seul littéral ferait échouer la CI sur trois systèmes ; en épingler deux conserve la
+    propriété qui compte : le littéral d'avant, pas un « comportement équivalent ».
+    """
+    expected = (
         "a38600d04acca2585b4701b3f179f53964755e9a34f84aee04f466712a3291e0"
+        if os.name == "nt"
+        else "8c56d51fb90ace831b19c655136b9a19a7275d050eefaadefa0caf67546debfa"
     )
+
+    assert server.approval_digest("t", {"x": 1}, cwd="C:/w", mode="dev") == expected
 
 
 def test_the_digest_changes_when_only_the_path_changes() -> None:
