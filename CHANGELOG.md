@@ -9,6 +9,35 @@ After 1.0.0, a removed or renamed route is a major version.
 Versions are read from `uhb/__init__.py` by `pyproject.toml`
 (`dynamic = ["version"]`), so a release is one edit, one tag, one GitHub release.
 
+## [0.4.0] — à publier
+
+### Added
+
+- **L'approbation couvre l'état du fichier qu'elle nomme** (PR #31) : `POST /tools/approvals` émet
+  un nonce à usage unique qui porte sur l'action *et* sur l'empreinte `sha256:<64 hex>` du contenu
+  de la cible (ou `absent`). À l'exécution, l'empreinte est recalculée ; une divergence répond
+  `409 target_state_changed` et rien ne s'exécute — le nonce est brûlé même dans ce cas, un second
+  essai répondant `invalidated` et non `inconnue`. Le raccordement interne → HTTP est dans le
+  handler d'exécution (`uhb/entrypoints/server.py`, branche `target_state_changed` : statut 409,
+  `code` du même nom), et prouvé par `test_the_observing_nonce_is_burned_and_says_invalidated`.
+- **Codes de refus typés** : `target_unreadable` (409), `target_outside_workspace` (403 à l'émission),
+  `approval_capacity` (503, plafond `MAX_PENDING = 256`), `canonical_payload_drift` (409). Chacun
+  nomme une cause différente, pour qu'un client n'ait pas à analyser une phrase.
+- **Chemin de cible absolu obligatoire** : une cible relative serait résolue contre le dossier de
+  travail du serveur, pas contre celui du code exécuté — elle est refusée **avant toute émission
+  de nonce**. Code interne `invalid_request`, statut `400`, et côté HTTP un corps
+  `type: invalid_request_error` dont le message nomme `target_path`. Prouvé par
+  `test_a_relative_target_is_refused_and_creates_no_approval` (registre vide après le refus) et
+  `test_the_http_mint_refuses_a_relative_target`.
+- **Journal des approbations** : chaque consommation écrit `expected=… observed=… invalidated=…
+  detail=…` ; une invalidation globale purge les nonces en attente et conserve les tombstones
+  jusqu'à leur échéance.
+
+### Changed
+
+- `uhb/tools/catalog.py` : la description de `target_path` dit désormais « as an ABSOLUTE path » et
+  explique pourquoi un chemin relatif se résoudrait ailleurs.
+
 ## [0.3.0] — 2026-11-19
 
 **The workshop runs the code, and the hook keeps it in its run.** `execute_code` no longer
