@@ -24,6 +24,11 @@ project); the command is `uhb`.
 
 ### 1. Routing that costs nothing
 
+> **Historical measurement.** The figures below were taken before 2026-12-08, and their exact context
+> (commit, Python, machine load) is no longer established. They are kept as a record, not as a current
+> claim. The measured values for today's code are in the root `README.md`, section *Routing that costs
+> nothing to decide* — including why a complete `route()` call costs more than the planning alone.
+
 The intent router classifies a request and plans a model chain in **0.013 ms**
 (p50) — no model call, no tokens. It is deterministic: same request, same policy,
 same chain, every time. You can inspect the decision before spending anything.
