@@ -32,6 +32,13 @@ Versions are read from `uhb/__init__.py` by `pyproject.toml`
 - **Journal des approbations** : chaque consommation écrit `expected=… observed=… invalidated=…
   detail=…` ; une invalidation globale purge les nonces en attente et conserve les tombstones
   jusqu'à leur échéance.
+- **Le scan voit le moteur qui tourne** : `measure_profile()` porte un bloc `engines`
+  (`{any, running: [{kind, url}]}`) qui sonde `127.0.0.1:8000` (llama.cpp) et `:11434`
+  (Ollama) en 0,8 s maximum. Quand plus aucune entrée du catalogue ne tient, la raison
+  nomme le moteur (« un moteur local tourne déjà (llama.cpp sur …) et occupe la carte :
+  0.4 Go libres seulement — l'arrêter libère sa VRAM ») au lieu de conclure « aucun
+  modèle ne tient » sur une machine où l'utilisateur fait déjà tourner le sien. Sans
+  moteur qui répond, la phrase d'origine reste : rien n'est inventé.
 
 ### Changed
 

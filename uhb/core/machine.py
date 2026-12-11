@@ -43,6 +43,15 @@ CPU_ONLY_MAX_GB = 4.0
 #: Every probe is bounded: a driver that hangs must not hang the harness.
 PROBE_TIMEOUT = 10.0
 
+#: Les moteurs locaux qu'un utilisateur laisse tourner sans le savoir. Deux ports
+#: connus, une sonde courte : la mesure ne doit jamais ralentir un scan, et un
+#: service qui met plus d'une seconde à répondre ne répond pas.
+ENGINE_PROBES = (
+    ("llama.cpp", "http://127.0.0.1:8000", ("/health", "/v1/models")),
+    ("ollama", "http://127.0.0.1:11434", ("/api/tags",)),
+)
+ENGINE_TIMEOUT = 0.8
+
 CATALOG_PATH = Path(__file__).with_name("model_catalog.json")
 
 GIB = 1024**3
@@ -215,10 +224,36 @@ def _ram() -> dict[str, Any]:
     }
 
 
+def _engine_answers(url: str, path: str) -> bool:
+    """Un port local répond-il sur ce chemin ? Une connexion refusée est un « non »."""
+    try:
+        with urllib.request.urlopen(f"{url}{path}", timeout=ENGINE_TIMEOUT) as response:
+            return int(getattr(response, "status", 0) or 0) == 200
+    except Exception:  # noqa: BLE001 - une sonde ne casse jamais le scan
+        return False
+
+
+def measure_engines() -> dict[str, Any]:
+    """Quel moteur local tourne déjà, et sur quel port.
+
+    Mesuré le 12/12 : la carte affichait 0,4 Go libres sur 8, ``nvidia-smi``
+    disait vrai, et le scan concluait « aucun modèle ne tient » alors que la
+    mémoire était tenue par le modèle de l'utilisateur. Un moteur qui répond
+    explique la pénurie ; il ne la crée pas.
+    """
+    running = [
+        {"kind": kind, "url": url}
+        for kind, url, paths in ENGINE_PROBES
+        if any(_engine_answers(url, path) for path in paths)
+    ]
+    return {"any": bool(running), "running": running}
+
+
 def measure_profile() -> dict[str, Any]:
     """Describe this machine. ``unknown`` names everything that could not be read."""
     gpu = measure_gpu()
     ram = _ram()
+    engines = measure_engines()
     try:
         disk = round(shutil.disk_usage(Path.home()).free / GIB, 1)
     except OSError:
@@ -232,6 +267,10 @@ def measure_profile() -> dict[str, Any]:
         "ram": ram,
         "disk": {"home_free_gb": disk},
         "gpu": gpu,
+        # Un moteur qui tourne explique une VRAM libre minuscule : sans ce bloc,
+        # le scan conclut « aucun modèle ne tient » alors que la mémoire est
+        # simplement occupée par le modèle de l'utilisateur (mesuré le 12/12).
+        "engines": engines,
     }
     unknown = []
     if not gpu:
@@ -311,6 +350,25 @@ def _public(entry: dict[str, Any], mode: str, warning: str | None) -> dict[str, 
     }
 
 
+def _engine_reason(profile: dict[str, Any], vram_free: float | None) -> str:
+    """La phrase qui explique une VRAM libre minuscule, quand un moteur la tient.
+
+    Rien quand aucun moteur ne répond : une phrase qui parle d'un moteur absent
+    serait inventée, et c'est exactement ce que ce module s'interdit.
+    """
+    running = ((profile.get("engines") or {}).get("running")) or []
+    if not running:
+        return ""
+    where = ", ".join(f"{item.get('kind')} sur {item.get('url')}" for item in running)
+    if vram_free is None:
+        return f"un moteur local tourne déjà ({where}) : la VRAM n'est pas mesurée"
+    return (
+        f"un moteur local tourne déjà ({where}) et occupe la carte : "
+        f"{vram_free:g} Go libres seulement — l'arrêter libère sa VRAM, "
+        "sans changer de modèle"
+    )
+
+
 def recommend(
     profile: dict[str, Any], catalog: dict[str, Any], category: str = "chat"
 ) -> dict[str, Any]:
@@ -332,6 +390,9 @@ def recommend(
             key=lambda e: -e["file_gb"],
         )
         if not small:
+            engine = _engine_reason(profile, vram)
+            if engine:
+                reasons.append(engine)
             return {"entry": None, "alternatives": [], "reasons": reasons}
         chosen = small[0]
         alternatives = [
@@ -379,6 +440,9 @@ def recommend(
             "reasons": reasons,
         }
     reasons.append(f"aucun modèle du catalogue ne tient dans {vram:g} Go de VRAM")
+    engine = _engine_reason(profile, vram)
+    if engine:
+        reasons.append(engine)
     return {"entry": None, "alternatives": alternatives, "reasons": reasons}
 
 

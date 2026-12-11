@@ -158,6 +158,58 @@ def test_recommend_is_pure() -> None:
     assert first == second
 
 
+def test_a_running_engine_explains_the_missing_vram() -> None:
+    """Mesuré le 12/12 : 0,4 Go libres et « aucun modèle ne tient », alors qu'un
+    modèle tournait. La phrase doit nommer le moteur, pas la carte."""
+    measured = profile(0.4, 46.0)
+    measured["engines"] = {
+        "any": True,
+        "running": [{"kind": "llama.cpp", "url": "http://127.0.0.1:8000"}],
+    }
+
+    verdict = machine.recommend(measured, CATALOG)
+
+    joined = " ".join(verdict["reasons"])
+    assert verdict["entry"] is None
+    assert "un moteur local tourne déjà" in joined
+    assert "llama.cpp sur http://127.0.0.1:8000" in joined
+    assert "l'arrêter libère sa VRAM" in joined
+
+
+def test_without_an_engine_the_old_sentence_stays() -> None:
+    verdict = machine.recommend(profile(0.4, 46.0), CATALOG)
+
+    joined = " ".join(verdict["reasons"])
+    assert "aucun modèle du catalogue ne tient" in joined
+    assert "moteur local tourne" not in joined, "aucun moteur ne répond : ne rien inventer"
+
+
+def test_measure_engines_names_only_what_answers(monkeypatch) -> None:
+    monkeypatch.setattr(machine, "_engine_answers", lambda url, path: url.endswith(":11434"))
+
+    engines = machine.measure_engines()
+
+    assert engines["any"] is True
+    assert engines["running"] == [{"kind": "ollama", "url": "http://127.0.0.1:11434"}]
+
+
+def test_measure_profile_carries_the_engines_block(monkeypatch) -> None:
+    monkeypatch.setattr(machine, "measure_gpu", lambda: None)
+    monkeypatch.setattr(
+        machine, "_ram", lambda: {"total_gb": 64.0, "free_gb": 40.0, "source": "test"}
+    )
+    monkeypatch.setattr(
+        machine,
+        "measure_engines",
+        lambda: {"any": True, "running": [{"kind": "ollama", "url": "u"}]},
+    )
+
+    assert machine.measure_profile()["engines"] == {
+        "any": True,
+        "running": [{"kind": "ollama", "url": "u"}],
+    }
+
+
 # --- profil mesuré --------------------------------------------------------- #
 
 
@@ -166,6 +218,8 @@ def test_a_missing_probe_becomes_unknown_not_a_number(monkeypatch) -> None:
     monkeypatch.setattr(
         machine, "_ram", lambda: {"total_gb": None, "free_gb": None, "source": None}
     )
+    # Aucune sonde réseau dans un test : les deux moteurs connus répondent « non ».
+    monkeypatch.setattr(machine, "measure_engines", lambda: {"any": False, "running": []})
 
     measured = machine.measure_profile()
 
