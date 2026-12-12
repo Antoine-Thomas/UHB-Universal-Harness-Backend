@@ -1000,3 +1000,89 @@ def test_the_catalog_lives_inside_the_package_so_it_ships() -> None:
     """Une politique absente du wheel, c'est un produit qui démarre sans catalogue."""
     assert machine.CATALOG_PATH.is_file()
     assert machine.CATALOG_PATH.parent == Path(machine.__file__).parent
+
+
+def _mini_book() -> dict:
+    return {
+        "version": "t",
+        "entries": [
+            {
+                "id": "petit:1b",
+                "engine": "ollama",
+                "categories": ["chat"],
+                "file_gb": 1.1,
+                "needs": {"vram_gb": 2.1, "ram_gb": 0.0, "disk_gb": 1.1},
+                "license": "Apache-2.0",
+                "verified": True,
+            },
+            {
+                "id": "moyen:7b",
+                "engine": "ollama",
+                "categories": ["chat"],
+                "file_gb": 4.7,
+                "needs": {"vram_gb": 5.7, "ram_gb": 0.0, "disk_gb": 4.7},
+                "license": "Apache-2.0",
+                "verified": True,
+            },
+            {
+                "id": "geant:26b",
+                "engine": "ollama",
+                "categories": ["chat"],
+                "moe": True,
+                "offloadable": True,
+                "file_gb": 18.0,
+                "needs": {"vram_gb": 19.3, "ram_gb": 62.0, "disk_gb": 18.0},
+                "license": "Apache-2.0",
+                "verified": False,
+            },
+        ],
+    }
+
+
+def _profile_with(vram_free: float, vram_total: float) -> dict:
+    return {
+        "ram": {"free_gb": 27.5},
+        "gpu": {"vendor": "nvidia", "vram_total_gb": vram_total, "vram_free_gb": vram_free},
+        "engines": {"any": True, "running": [{"kind": "ollama", "url": "http://127.0.0.1:11434"}]},
+        "unknown": [],
+    }
+
+
+def test_a_full_card_says_what_would_fit_once_it_is_freed() -> None:
+    """Mesuré le 12/12 : 0,6 Go libres (Ollama garde son modèle) → « rien ne tient ».
+
+    L'utilisateur doit lire ce qui tiendrait, pas seulement ce qui ne tient pas.
+    """
+    verdict = machine.recommend(_profile_with(0.6, 8.0), _mini_book())
+
+    assert verdict["entry"] is None
+    joined = " | ".join(verdict["reasons"])
+    assert "carte libérée (8 Go)" in joined
+    assert "moyen:7b" in joined, joined
+    assert "petit:1b" not in joined.split("carte libérée")[1].split("|")[0]
+
+
+def test_a_small_card_promises_nothing() -> None:
+    """2 Go de carte : même vide, rien ne tient — donc aucune phrase ne l'affirme."""
+    verdict = machine.recommend(_profile_with(0.2, 2.0), _mini_book())
+
+    assert verdict["entry"] is None
+    assert not any("carte libérée" in r for r in verdict["reasons"]), verdict["reasons"]
+
+
+def test_an_offload_only_model_is_never_offered_as_fitting() -> None:
+    """Le 26B MoE tient en RAM, pas en VRAM : il ne doit pas passer pour « tiendrait »."""
+    verdict = machine.recommend(_profile_with(0.6, 32.0), _mini_book())
+
+    joined = " | ".join(verdict["reasons"])
+    assert "geant:26b" not in joined.split("carte libérée")[1].split("—")[0]
+    assert any(a["id"] == "geant:26b" for a in verdict["alternatives"])
+
+
+def test_an_unmeasured_card_says_nothing_about_freeing_it() -> None:
+    profile = _profile_with(0.6, 8.0)
+    profile["gpu"]["vram_total_gb"] = None
+
+    verdict = machine.recommend(profile, _mini_book())
+
+    assert not any("carte libérée" in r for r in verdict["reasons"])

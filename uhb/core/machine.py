@@ -320,6 +320,26 @@ def _fits_vram(entry: dict[str, Any], vram_free: float | None) -> bool:
     return vram_free is not None and vram_free >= entry["needs"]["vram_gb"] + MARGIN_GB
 
 
+def _on_an_empty_card(
+    entries: list[dict[str, Any]], vram_total: float | None
+) -> dict[str, Any] | None:
+    """Le plus gros modèle qui tiendrait si la carte était vide.
+
+    Mesuré le 12/12 : la carte affichait 0,6 Go libres parce qu'Ollama gardait son
+    modèle chargé ; le catalogue répondait « aucun modèle ne tient » sans jamais
+    dire qu'un 7B tiendrait une fois la VRAM libérée. On ne promet rien : on lit
+    la VRAM **totale** du pilote, et seulement si elle est mesurée.
+    """
+    if vram_total is None:
+        return None
+    fits = [
+        e
+        for e in entries
+        if e["needs"]["vram_gb"] + MARGIN_GB <= vram_total and not e.get("offloadable")
+    ]
+    return max(fits, key=lambda e: e["file_gb"]) if fits else None
+
+
 def _fits_offload(
     entry: dict[str, Any], vram_free: float | None, ram_free: float | None
 ) -> bool:
@@ -440,6 +460,13 @@ def recommend(
             "reasons": reasons,
         }
     reasons.append(f"aucun modèle du catalogue ne tient dans {vram:g} Go de VRAM")
+    free_me = _on_an_empty_card(entries, gpu.get("vram_total_gb"))
+    if free_me:
+        reasons.append(
+            f"carte libérée ({gpu['vram_total_gb']:g} Go) : {free_me['id']} "
+            f"({free_me['needs']['vram_gb']:g} Go avec la marge de {MARGIN_GB:g} Go) "
+            "tiendrait — libérer la VRAM d'abord"
+        )
     engine = _engine_reason(profile, vram)
     if engine:
         reasons.append(engine)

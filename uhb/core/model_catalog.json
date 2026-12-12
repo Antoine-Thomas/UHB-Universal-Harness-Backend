@@ -69,7 +69,7 @@
       "source_url": "https://ollama.com/library/qwen3.5",
       "verified": true,
       "date_checked": "2026-11-27",
-      "notes": "6,6 Go mesurés (ollama list) ; plus gros palier qui tient sur 8 Go de VRAM."
+      "notes": "6,6 Go mesurés (ollama list) ; 7,6 Go nécessaires + 0,8 Go de marge = 8,4 Go : ne tient pas sur une carte de 8 Go (il faut 9 Go ou une marge réduite). Vérifié le 12/12 : c'était la seule note qui promettait un palier que la règle refuse."
     },
     {
       "id": "inkling-2-mini:26b-a5b-iq4_NL",
