@@ -34,7 +34,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .memory_envelope import MEASURED_OFFLOAD_TOK_S, audit, offload_annotation
+from .memory_envelope import (
+    DEFAULT_CONTEXT_TOKENS,
+    MEASURED_OFFLOAD_TOK_S,
+    audit,
+    offload_annotation,
+)
 
 #: Free VRAM kept aside for the desktop, the KV cache and the driver.
 MARGIN_GB = 0.8
@@ -360,6 +365,7 @@ def _public(
     *,
     vram_free_gb: float | None = None,
     vram_total_gb: float | None = None,
+    context_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Une entrée rendue publique, avec son enveloppe mémoire et son verdict.
 
@@ -368,7 +374,7 @@ def _public(
     de 32 k ne rentrait pas. L'enveloppe le dit avant le clic, et le verdict cite un
     débit mesuré au lieu d'un adjectif.
     """
-    memory = audit(entry, vram_free_gb, vram_total_gb)
+    memory = audit(entry, vram_free_gb, vram_total_gb, context_tokens or DEFAULT_CONTEXT_TOKENS)
     return {
         "id": entry["id"],
         "engine": entry["engine"],
@@ -411,7 +417,10 @@ def _engine_reason(profile: dict[str, Any], vram_free: float | None) -> str:
 
 
 def recommend(
-    profile: dict[str, Any], catalog: dict[str, Any], category: str = "chat"
+    profile: dict[str, Any],
+    catalog: dict[str, Any],
+    category: str = "chat",
+    context_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Pick what this machine can run, best first. Pure function."""
     gpu = profile.get("gpu") or {}
@@ -450,7 +459,7 @@ def recommend(
             if e is not chosen and _fits_offload(e, vram, ram)
         ]
         return {
-            "entry": _public(chosen, "cpu", None, vram_free_gb=vram),
+            "entry": _public(chosen, "cpu", None, vram_free_gb=vram, context_tokens=context_tokens),
             "alternatives": alternatives,
             "reasons": reasons,
         }
@@ -474,6 +483,7 @@ def recommend(
                 f"~{MEASURED_OFFLOAD_TOK_S:g} tok/s mesurés",
                 vram_free_gb=vram,
                 vram_total_gb=gpu.get("vram_total_gb"),
+                context_tokens=context_tokens,
             ),
             "default_checked": False,
         }
@@ -491,6 +501,7 @@ def recommend(
                 None,
                 vram_free_gb=vram,
                 vram_total_gb=gpu.get("vram_total_gb"),
+                context_tokens=context_tokens,
             ),
             "alternatives": alternatives,
             "reasons": reasons,
@@ -513,11 +524,16 @@ def scan(
     profile: dict[str, Any] | None = None,
     catalog: dict[str, Any] | None = None,
     category: str = "chat",
+    context_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Profile + catalogue + recommendation, with the reasons that led there."""
+    """Profile + catalogue + recommendation, with the reasons that led there.
+
+    `context_tokens` est la fenêtre que le poste demandera : elle change le cache de
+    contexte, donc le verdict. Sans elle, l'estimation retombe sur son défaut.
+    """
     measured = profile if profile is not None else measure_profile()
     book = catalog if catalog is not None else load_catalog()
-    verdict = recommend(measured, book, category)
+    verdict = recommend(measured, book, category, context_tokens=context_tokens)
     return {
         "profile": measured,
         "catalog": {

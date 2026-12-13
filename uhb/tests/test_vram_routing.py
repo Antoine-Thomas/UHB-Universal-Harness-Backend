@@ -118,3 +118,32 @@ def test_the_routing_still_recommends_something_when_the_probe_is_silent() -> No
 
     assert published["vram_status"] == "unknown"
     assert published["estimated_tps"] is None
+
+
+def test_the_same_model_changes_verdict_with_the_context() -> None:
+    """Le chiffre transmis change la réponse : 7B à 8 000 tient, à 24 000 déborde.
+
+    Mesuré le 13/12 : `qwen2.5:7b` fait 56,3 tok/s sur cette carte. Annoncer
+    « débordement » sans savoir la fenêtre du tour serait donc un mensonge — et
+    c'est exactement ce que UH corrige en transmettant `context_tokens`.
+    """
+    entry = {"file_gb": 4.7}
+
+    assert env.audit(entry, 6.5, 8.0, 8_000)["state"] == "gpu"
+    assert env.audit(entry, 6.5, 8.0, 24_000)["state"] == "offload"
+
+
+def test_the_scan_carries_the_session_window_into_the_envelope() -> None:
+    profile = {"gpu": {"vram_total_gb": 8.0, "vram_free_gb": 6.5}, "ram": {"free_gb": 40.0}}
+
+    answer = machine.scan(profile=profile, catalog=machine.load_catalog(), context_tokens=24_000)
+
+    assert answer["entry"]["memory"]["envelope"]["context_tokens"] == 24_000
+
+
+def test_without_a_window_the_estimate_falls_back_on_its_default() -> None:
+    profile = {"gpu": {"vram_total_gb": 8.0, "vram_free_gb": 6.5}, "ram": {"free_gb": 40.0}}
+
+    answer = machine.scan(profile=profile, catalog=machine.load_catalog())
+
+    assert answer["entry"]["memory"]["envelope"]["context_tokens"] == env.DEFAULT_CONTEXT_TOKENS
