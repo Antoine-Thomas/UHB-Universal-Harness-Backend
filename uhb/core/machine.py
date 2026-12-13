@@ -34,6 +34,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .memory_envelope import MEASURED_OFFLOAD_TOK_S, audit, offload_annotation
+
 #: Free VRAM kept aside for the desktop, the KV cache and the driver.
 MARGIN_GB = 0.8
 
@@ -351,7 +353,22 @@ def _fits_offload(
     return vram_free + ram_free >= entry["needs"]["vram_gb"] + MARGIN_GB
 
 
-def _public(entry: dict[str, Any], mode: str, warning: str | None) -> dict[str, Any]:
+def _public(
+    entry: dict[str, Any],
+    mode: str,
+    warning: str | None,
+    *,
+    vram_free_gb: float | None = None,
+    vram_total_gb: float | None = None,
+) -> dict[str, Any]:
+    """Une entrée rendue publique, avec son enveloppe mémoire et son verdict.
+
+    `needs.vram_gb` du catalogue suppose une longueur de contexte implicite ; le
+    13/12, `qwen3:8b` tenait « presque » et générait à 2,34 tok/s parce que le cache
+    de 32 k ne rentrait pas. L'enveloppe le dit avant le clic, et le verdict cite un
+    débit mesuré au lieu d'un adjectif.
+    """
+    memory = audit(entry, vram_free_gb, vram_total_gb)
     return {
         "id": entry["id"],
         "engine": entry["engine"],
@@ -365,6 +382,10 @@ def _public(entry: dict[str, Any], mode: str, warning: str | None) -> dict[str, 
         "notes": entry.get("notes"),
         "mode": mode,
         "warning": warning,
+        "memory": memory,
+        # Les deux champs que la matrice de validation nomme : `vram_status` dit le
+        # risque, `estimated_tps` cite un débit mesuré, jamais un adjectif.
+        **offload_annotation(memory),
         # A warning means a human decided, not a default: never pre-ticked.
         "default_checked": warning is None,
     }
@@ -417,14 +438,19 @@ def recommend(
         chosen = small[0]
         alternatives = [
             {
-                **_public(e, "offload", "lenteur non mesurée : experts en RAM"),
+                **_public(
+                    e,
+                    "offload",
+                    "lenteur non mesurée : experts en RAM",
+                    vram_free_gb=vram,
+                ),
                 "default_checked": False,
             }
             for e in sorted(entries, key=lambda e: -e["file_gb"])
             if e is not chosen and _fits_offload(e, vram, ram)
         ]
         return {
-            "entry": _public(chosen, "cpu", None),
+            "entry": _public(chosen, "cpu", None, vram_free_gb=vram),
             "alternatives": alternatives,
             "reasons": reasons,
         }
@@ -442,8 +468,12 @@ def recommend(
             **_public(
                 e,
                 "offload",
-                f"ne tient pas en {vram:g} Go de VRAM : experts en RAM, "
-                "lenteur non mesurée",
+                # Le débit n'est plus « non mesuré » : le 13/12, un 8B débordant a
+                # donné 2,34 tok/s dans `server.log` d'Ollama, sur cette carte.
+                f"ne tient pas en {vram:g} Go de VRAM : débordement RAM, "
+                f"~{MEASURED_OFFLOAD_TOK_S:g} tok/s mesurés",
+                vram_free_gb=vram,
+                vram_total_gb=gpu.get("vram_total_gb"),
             ),
             "default_checked": False,
         }
@@ -455,7 +485,13 @@ def recommend(
             f"{MARGIN_GB:g} Go"
         )
         return {
-            "entry": _public(fits[0], "vram", None),
+            "entry": _public(
+                fits[0],
+                "vram",
+                None,
+                vram_free_gb=vram,
+                vram_total_gb=gpu.get("vram_total_gb"),
+            ),
             "alternatives": alternatives,
             "reasons": reasons,
         }
@@ -673,7 +709,11 @@ def _safe_run_id(run_id: Any) -> str:
     chemin, et le message ne le répète pas — un run_id de 10 000 caractères n'a
     rien à faire dans une réponse ni dans un journal.
     """
-    if not isinstance(run_id, str) or ".." in run_id or not RUN_ID_PATTERN.fullmatch(run_id):
+    if (
+        not isinstance(run_id, str)
+        or ".." in run_id
+        or not RUN_ID_PATTERN.fullmatch(run_id)
+    ):
         raise MachineError("téléchargement inconnu", status=404)
     return run_id
 
@@ -880,6 +920,7 @@ def start_pull(
     def worker() -> None:
         succeeded = False
         try:
+
             def progress(update: dict[str, Any]) -> None:
                 """Met à jour l'affichage, au mieux.
 
