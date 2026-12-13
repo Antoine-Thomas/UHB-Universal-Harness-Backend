@@ -957,7 +957,14 @@ class Handler(BaseHTTPRequestHandler):
             from ..core import machine as models
 
             try:
-                self._json(200, models.scan(category=str(payload.get("category") or "chat")))
+                asked = payload.get("context_tokens")
+                self._json(
+                    200,
+                    models.scan(
+                        category=str(payload.get("category") or "chat"),
+                        context_tokens=int(asked) if isinstance(asked, (int, float)) else None,
+                    ),
+                )
             except models.MachineError as exc:
                 self._json(exc.status, {"error": {"message": str(exc), "type": "machine"}})
         elif path == "/models/pull":

@@ -56,6 +56,22 @@
       "notes": "4,7 Go mesurés (ollama list) ; palier 8 Go de VRAM."
     },
     {
+      "id": "qwen3:8b",
+      "engine": "ollama",
+      "categories": ["chat"],
+      "quant": "Q4_K_M",
+      "params_total_b": 8.2,
+      "params_active_b": 8.2,
+      "file_gb": 9.6,
+      "needs": {"vram_gb": 11.6, "ram_gb": 0.0, "disk_gb": 9.6},
+      "license": "Apache-2.0",
+      "license_source": "à vérifier",
+      "source_url": "https://ollama.com/library/qwen3",
+      "verified": true,
+      "date_checked": "2026-12-13",
+      "notes": "Mesuré le 2026-12-13 sur une RTX 3070 Ti 8 Go : /api/ps donne 10 320 326 162 octets de fichiers et 6 328 376 360 octets en VRAM à 32 768 tokens de contexte ; le même jour server.log donnait tg = 2.34 t/s, soit un débordement sur la RAM. needs.vram_gb = 10,32 Go de poids + 0,44 Go de cache à 8 000 tokens + marge : ce qu'il faut pour tourner entièrement sur GPU. Il ne tient pas sur 8 Go (seuls 5,89 Go y sont entrés), un 16 Go le prend."
+    },
+    {
       "id": "qwen3.5:9b",
       "engine": "ollama",
       "categories": ["chat"],
@@ -69,7 +85,7 @@
       "source_url": "https://ollama.com/library/qwen3.5",
       "verified": true,
       "date_checked": "2026-11-27",
-      "notes": "6,6 Go mesurés (ollama list) ; plus gros palier qui tient sur 8 Go de VRAM."
+      "notes": "6,6 Go mesurés (ollama list) ; 7,6 Go nécessaires + 0,8 Go de marge = 8,4 Go : ne tient pas sur une carte de 8 Go (il faut 9 Go ou une marge réduite). Vérifié le 12/12 : c'était la seule note qui promettait un palier que la règle refuse."
     },
     {
       "id": "inkling-2-mini:26b-a5b-iq4_NL",

@@ -34,6 +34,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from .memory_envelope import (
+    DEFAULT_CONTEXT_TOKENS,
+    MEASURED_OFFLOAD_TOK_S,
+    audit,
+    offload_annotation,
+)
+
 #: Free VRAM kept aside for the desktop, the KV cache and the driver.
 MARGIN_GB = 0.8
 
@@ -320,6 +327,26 @@ def _fits_vram(entry: dict[str, Any], vram_free: float | None) -> bool:
     return vram_free is not None and vram_free >= entry["needs"]["vram_gb"] + MARGIN_GB
 
 
+def _on_an_empty_card(
+    entries: list[dict[str, Any]], vram_total: float | None
+) -> dict[str, Any] | None:
+    """Le plus gros modèle qui tiendrait si la carte était vide.
+
+    Mesuré le 12/12 : la carte affichait 0,6 Go libres parce qu'Ollama gardait son
+    modèle chargé ; le catalogue répondait « aucun modèle ne tient » sans jamais
+    dire qu'un 7B tiendrait une fois la VRAM libérée. On ne promet rien : on lit
+    la VRAM **totale** du pilote, et seulement si elle est mesurée.
+    """
+    if vram_total is None:
+        return None
+    fits = [
+        e
+        for e in entries
+        if e["needs"]["vram_gb"] + MARGIN_GB <= vram_total and not e.get("offloadable")
+    ]
+    return max(fits, key=lambda e: e["file_gb"]) if fits else None
+
+
 def _fits_offload(
     entry: dict[str, Any], vram_free: float | None, ram_free: float | None
 ) -> bool:
@@ -331,7 +358,23 @@ def _fits_offload(
     return vram_free + ram_free >= entry["needs"]["vram_gb"] + MARGIN_GB
 
 
-def _public(entry: dict[str, Any], mode: str, warning: str | None) -> dict[str, Any]:
+def _public(
+    entry: dict[str, Any],
+    mode: str,
+    warning: str | None,
+    *,
+    vram_free_gb: float | None = None,
+    vram_total_gb: float | None = None,
+    context_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Une entrée rendue publique, avec son enveloppe mémoire et son verdict.
+
+    `needs.vram_gb` du catalogue suppose une longueur de contexte implicite ; le
+    13/12, `qwen3:8b` tenait « presque » et générait à 2,34 tok/s parce que le cache
+    de 32 k ne rentrait pas. L'enveloppe le dit avant le clic, et le verdict cite un
+    débit mesuré au lieu d'un adjectif.
+    """
+    memory = audit(entry, vram_free_gb, vram_total_gb, context_tokens or DEFAULT_CONTEXT_TOKENS)
     return {
         "id": entry["id"],
         "engine": entry["engine"],
@@ -345,6 +388,10 @@ def _public(entry: dict[str, Any], mode: str, warning: str | None) -> dict[str, 
         "notes": entry.get("notes"),
         "mode": mode,
         "warning": warning,
+        "memory": memory,
+        # Les deux champs que la matrice de validation nomme : `vram_status` dit le
+        # risque, `estimated_tps` cite un débit mesuré, jamais un adjectif.
+        **offload_annotation(memory),
         # A warning means a human decided, not a default: never pre-ticked.
         "default_checked": warning is None,
     }
@@ -370,7 +417,10 @@ def _engine_reason(profile: dict[str, Any], vram_free: float | None) -> str:
 
 
 def recommend(
-    profile: dict[str, Any], catalog: dict[str, Any], category: str = "chat"
+    profile: dict[str, Any],
+    catalog: dict[str, Any],
+    category: str = "chat",
+    context_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Pick what this machine can run, best first. Pure function."""
     gpu = profile.get("gpu") or {}
@@ -397,14 +447,19 @@ def recommend(
         chosen = small[0]
         alternatives = [
             {
-                **_public(e, "offload", "lenteur non mesurée : experts en RAM"),
+                **_public(
+                    e,
+                    "offload",
+                    "lenteur non mesurée : experts en RAM",
+                    vram_free_gb=vram,
+                ),
                 "default_checked": False,
             }
             for e in sorted(entries, key=lambda e: -e["file_gb"])
             if e is not chosen and _fits_offload(e, vram, ram)
         ]
         return {
-            "entry": _public(chosen, "cpu", None),
+            "entry": _public(chosen, "cpu", None, vram_free_gb=vram, context_tokens=context_tokens),
             "alternatives": alternatives,
             "reasons": reasons,
         }
@@ -422,8 +477,13 @@ def recommend(
             **_public(
                 e,
                 "offload",
-                f"ne tient pas en {vram:g} Go de VRAM : experts en RAM, "
-                "lenteur non mesurée",
+                # Le débit n'est plus « non mesuré » : le 13/12, un 8B débordant a
+                # donné 2,34 tok/s dans `server.log` d'Ollama, sur cette carte.
+                f"ne tient pas en {vram:g} Go de VRAM : débordement RAM, "
+                f"~{MEASURED_OFFLOAD_TOK_S:g} tok/s mesurés",
+                vram_free_gb=vram,
+                vram_total_gb=gpu.get("vram_total_gb"),
+                context_tokens=context_tokens,
             ),
             "default_checked": False,
         }
@@ -435,11 +495,25 @@ def recommend(
             f"{MARGIN_GB:g} Go"
         )
         return {
-            "entry": _public(fits[0], "vram", None),
+            "entry": _public(
+                fits[0],
+                "vram",
+                None,
+                vram_free_gb=vram,
+                vram_total_gb=gpu.get("vram_total_gb"),
+                context_tokens=context_tokens,
+            ),
             "alternatives": alternatives,
             "reasons": reasons,
         }
     reasons.append(f"aucun modèle du catalogue ne tient dans {vram:g} Go de VRAM")
+    free_me = _on_an_empty_card(entries, gpu.get("vram_total_gb"))
+    if free_me:
+        reasons.append(
+            f"carte libérée ({gpu['vram_total_gb']:g} Go) : {free_me['id']} "
+            f"({free_me['needs']['vram_gb']:g} Go avec la marge de {MARGIN_GB:g} Go) "
+            "tiendrait — libérer la VRAM d'abord"
+        )
     engine = _engine_reason(profile, vram)
     if engine:
         reasons.append(engine)
@@ -450,11 +524,16 @@ def scan(
     profile: dict[str, Any] | None = None,
     catalog: dict[str, Any] | None = None,
     category: str = "chat",
+    context_tokens: int | None = None,
 ) -> dict[str, Any]:
-    """Profile + catalogue + recommendation, with the reasons that led there."""
+    """Profile + catalogue + recommendation, with the reasons that led there.
+
+    `context_tokens` est la fenêtre que le poste demandera : elle change le cache de
+    contexte, donc le verdict. Sans elle, l'estimation retombe sur son défaut.
+    """
     measured = profile if profile is not None else measure_profile()
     book = catalog if catalog is not None else load_catalog()
-    verdict = recommend(measured, book, category)
+    verdict = recommend(measured, book, category, context_tokens=context_tokens)
     return {
         "profile": measured,
         "catalog": {
@@ -646,7 +725,11 @@ def _safe_run_id(run_id: Any) -> str:
     chemin, et le message ne le répète pas — un run_id de 10 000 caractères n'a
     rien à faire dans une réponse ni dans un journal.
     """
-    if not isinstance(run_id, str) or ".." in run_id or not RUN_ID_PATTERN.fullmatch(run_id):
+    if (
+        not isinstance(run_id, str)
+        or ".." in run_id
+        or not RUN_ID_PATTERN.fullmatch(run_id)
+    ):
         raise MachineError("téléchargement inconnu", status=404)
     return run_id
 
@@ -853,6 +936,7 @@ def start_pull(
     def worker() -> None:
         succeeded = False
         try:
+
             def progress(update: dict[str, Any]) -> None:
                 """Met à jour l'affichage, au mieux.
 
