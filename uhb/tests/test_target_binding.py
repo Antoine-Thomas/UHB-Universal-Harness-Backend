@@ -703,7 +703,7 @@ def test_the_digest_without_a_target_is_the_historical_one() -> None:
         "params": {},
         "cwd": "",
         "mode": "",
-        "policy": server.POLICY_VERSION,
+        "policy": 1,
     }
     blob = json.dumps(
         payload,
@@ -717,8 +717,9 @@ def test_the_digest_without_a_target_is_the_historical_one() -> None:
         "1d346a0935827efb4f131282a41c25209c68a45e4cc46b58cb6b4204786bca9f"
     )
     # Et la fonction elle-même, pas seulement la recette reconstruite : c'est elle que le
-    # serveur appelle, et c'est elle qu'une clé vide casserait.
-    assert server.approval_digest("t") == (
+    # serveur appelle, et c'est elle qu'une clé vide casserait. Le vecteur reste celui de
+    # la politique 1 ; la politique courante est couverte par les tests de contrat.
+    assert server.approval_digest("t", policy=1) == (
         "1d346a0935827efb4f131282a41c25209c68a45e4cc46b58cb6b4204786bca9f"
     )
 
@@ -737,7 +738,9 @@ def test_the_digest_with_an_action_is_the_historical_one() -> None:
         else "8c56d51fb90ace831b19c655136b9a19a7275d050eefaadefa0caf67546debfa"
     )
 
-    assert server.approval_digest("t", {"x": 1}, cwd="C:/w", mode="dev") == expected
+    assert server.approval_digest(
+        "t", {"x": 1}, cwd="C:/w", mode="dev", policy=1
+    ) == expected
 
 
 def test_the_digest_changes_when_only_the_path_changes() -> None:

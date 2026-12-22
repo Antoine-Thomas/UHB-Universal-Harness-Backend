@@ -30,7 +30,7 @@ from .types import (
 #: la lecture la plus faible. Elle vit ici, dans le contrat, parce que c'est la seule
 #: chose que UH et UHB partagent : un second numéro dans `server.py` pourrait annoncer
 #: `1` en appliquant autre chose.
-APPROVAL_POLICY = 1
+APPROVAL_POLICY = 2
 
 #: P2-9 — le contrat *de fil* entre UH et UHB, publié dans `GET /status`.
 #: Majeure = forme des réponses (une différence n'est pas négociable, UH refuse

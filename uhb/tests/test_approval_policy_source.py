@@ -7,8 +7,9 @@ chose — exactement le mensonge que la liaison d'approbation doit rendre imposs
 
 Le contrat testé :
 
-* `APPROVAL_POLICY` vit dans `uhb/core/contract.py`, et vaut `1` (épinglé : un
-  changement de sens doit être un acte conscient, pas un effet de bord) ;
+* `APPROVAL_POLICY` vit dans `uhb/core/contract.py`, et vaut `2` (épinglé : un
+  changement de sens doit être un acte conscient, pas un effet de bord ; la version 2
+  couvre les six outils desktop en plus d'`execute_code`) ;
 * `WIRE` le publie sous `approval_policy`, donc `GET /status` aussi ;
 * `server.POLICY_VERSION` **est** cette constante (identité d'objet, pas égalité de
   valeur : un `1` recopié passerait une comparaison par valeur) ;
@@ -24,9 +25,9 @@ from uhb.entrypoints import server
 from uhb.tests.conftest import _Server
 
 
-def test_the_policy_version_is_pinned_to_one() -> None:
+def test_the_policy_version_is_pinned_to_two() -> None:
     """Changer le sens d'une approbation doit être un acte, pas une dérive."""
-    assert contract.APPROVAL_POLICY == 1
+    assert contract.APPROVAL_POLICY == 2
 
 
 def test_the_wire_contract_keeps_its_shape() -> None:
@@ -75,6 +76,6 @@ def test_status_serves_the_policy_over_http(http_server: _Server) -> None:
         conn.close()
 
     assert data["approval_policy"] == contract.APPROVAL_POLICY
-    assert data["approval_policy"] == 1
+    assert data["approval_policy"] == 2
     # et le contrat de fil n'a pas bouge : ajouter une cle la aurait casse UH
     assert data["contract"] == {"name": "uh-uhb", "version": 1, "minor": 0}

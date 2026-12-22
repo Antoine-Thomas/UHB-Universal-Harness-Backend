@@ -152,11 +152,13 @@ def _server(mode: str):
     return httpd, original
 
 
-def _post(port: int, path: str, payload: dict) -> tuple[int, dict]:
+def _post(port: int, path: str, payload: dict, *, token: str | None = None) -> tuple[int, dict]:
+    headers = {"Content-Type": "application/json"}
+    if token is not None:
+        headers["X-UHB-Token"] = token
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
-        conn.request("POST", path, body=json.dumps(payload).encode(),
-                     headers={"Content-Type": "application/json"})
+        conn.request("POST", path, body=json.dumps(payload).encode(), headers=headers)
         response = conn.getresponse()
         return response.status, json.loads(response.read().decode())
     finally:
@@ -170,10 +172,24 @@ def _restore(original: str) -> None:
 
 
 @pytest.mark.skipif(not desktop.backend_status()["available"], reason="no accessibility backend")
-def test_the_route_calls_a_desktop_tool_when_the_mode_allows_it() -> None:
+def test_the_route_calls_a_desktop_tool_when_the_mode_allows_it(monkeypatch) -> None:
+    from uhb.entrypoints import server as server_module
+
+    monkeypatch.setenv(server_module.OPERATOR_TOKEN_ENV, "test-operator-token")
     httpd, original = _server("dev")
+    port = httpd.server_address[1]
     try:
-        status, data = _post(httpd.server_address[1], "/tools/desktop_windows", {})
+        status, minted = _post(
+            port, "/tools/approvals",
+            {"tool": "desktop_windows", "params": {}},
+            token="test-operator-token",
+        )
+        assert status == 200, minted
+        status, data = _post(
+            port, "/tools/desktop_windows",
+            {"approval_id": minted["approval_id"]},
+            token="test-operator-token",
+        )
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -198,11 +214,24 @@ def test_the_route_refuses_a_desktop_tool_the_mode_does_not_declare(capsys) -> N
     assert "[uhb] tools/execute refused (403)" in capsys.readouterr().out
 
 
-def test_the_route_refuses_an_unsafe_url_with_a_status_the_client_can_read() -> None:
+def test_the_route_refuses_an_unsafe_url_with_a_status_the_client_can_read(monkeypatch) -> None:
+    from uhb.entrypoints import server as server_module
+
+    monkeypatch.setenv(server_module.OPERATOR_TOKEN_ENV, "test-operator-token")
     httpd, original = _server("dev")
+    port = httpd.server_address[1]
     try:
-        status, data = _post(httpd.server_address[1], "/tools/desktop_open_url",
-                             {"url": "file:///etc/passwd"})
+        status, minted = _post(
+            port, "/tools/approvals",
+            {"tool": "desktop_open_url", "params": {"url": "file:///etc/passwd"}},
+            token="test-operator-token",
+        )
+        assert status == 200, minted
+        status, data = _post(
+            port, "/tools/desktop_open_url",
+            {"url": "file:///etc/passwd", "approval_id": minted["approval_id"]},
+            token="test-operator-token",
+        )
     finally:
         httpd.shutdown()
         httpd.server_close()
