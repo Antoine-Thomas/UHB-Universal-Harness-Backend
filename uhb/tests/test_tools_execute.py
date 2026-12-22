@@ -742,9 +742,18 @@ def test_an_unknown_approval_is_refused(http_server: _Server) -> None:
     assert data["error"]["code"] == "approval_required"
 
 
-def test_the_approval_route_only_mints_for_execute_code(http_server: _Server) -> None:
-    status, _data = http_server.post_unapproved("/tools/approvals", {"tool": "desktop_snapshot"})
+def test_the_approval_route_mints_for_desktop_and_refuses_unknown_tools(
+    http_server: _Server,
+) -> None:
+    status, data = http_server.post_unapproved(
+        "/tools/approvals", {"tool": "desktop_snapshot", "params": {}}
+    )
+    assert status == 200, data
+    assert data["approval_id"]
 
+    status, _data = http_server.post_unapproved(
+        "/tools/approvals", {"tool": "not_a_desktop_tool", "params": {}}
+    )
     assert status == 400
 
 

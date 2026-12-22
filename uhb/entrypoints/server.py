@@ -102,6 +102,11 @@ _APPROVALS: dict[str, _Pending] = {}
 #: redeviendrait « inconnue » avant l'heure et la distinction serait perdue.
 _TOMBSTONES: dict[str, float] = {}
 _APPROVALS_LOCK = threading.Lock()
+#: Serialises the OS accessibility calls behind the desktop tools. It lives here,
+#: around the outer call, rather than in desktop.py: desktop.find() calls snapshot()
+#: internally and a non-reentrant lock there would deadlock itself. The lock is only
+#: taken after consume_approval() has released _APPROVALS_LOCK.
+_DESKTOP_EXEC_LOCK = threading.Lock()
 #: 256, arbitré par l'opérateur : constante de module, sans variable d'environnement ni
 #: entrée de configuration. Au-delà on refuse une NOUVELLE approbation ; on n'évince
 #: jamais une nonce vivante pour faire de la place.
@@ -681,6 +686,17 @@ def _invalidate_all() -> int:
     return moved
 
 
+#: Closed list: every desktop tool is gated the same way as execute_code. A new
+#: desktop tool must be added here and in TOOL_CALLS; there is no prefix wildcard.
+DESKTOP_TOOLS: frozenset[str] = frozenset({
+    "desktop_windows",
+    "desktop_snapshot",
+    "desktop_find",
+    "desktop_click",
+    "desktop_type",
+    "desktop_open_url",
+})
+
 #: The implementations behind `POST /tools/<name>`. One table, so the catalogue and
 #: the dispatch cannot disagree about what exists; a name in `catalog.TOOLS` with no
 #: entry here answers 500 "catalogued but not wired", which is the bug it is.
@@ -692,6 +708,56 @@ TOOL_CALLS: dict[str, Callable[..., dict[str, Any]]] = {
     "desktop_type": desktop.type_text,
     "desktop_open_url": desktop.open_url,
 }
+
+
+def _validate_tool_parameter(name: str, value: Any, schema: Mapping[str, Any]) -> None:
+    """Validate the desktop parameter types the catalogue publishes."""
+    expected = schema.get("type")
+    if expected == "string" and not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    if expected == "integer":
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(f"{name} must be an integer")
+        if "minimum" in schema and value < int(schema["minimum"]):
+            raise ValueError(f"{name} must be >= {schema['minimum']}")
+        if "maximum" in schema and value > int(schema["maximum"]):
+            raise ValueError(f"{name} must be <= {schema['maximum']}")
+    if expected == "boolean" and not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    allowed = schema.get("enum")
+    if allowed is not None and value not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(map(str, allowed))}")
+
+
+def _canonicalize_tool_params(name: str, params: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The one canonical argument object shared by mint and execution.
+
+    Only keys declared in the catalogue are kept, schema defaults are filled in, and
+    required keys are checked. Extra keys are ignored, so an ``approval_id`` sent in
+    the same body never reaches TOOL_CALLS and never changes the fingerprint.
+    """
+    spec = catalog.get(name)
+    if spec is None:
+        raise ValueError(f"unknown tool {name!r}")
+    if params is None:
+        given: Mapping[str, Any] = {}
+    elif isinstance(params, Mapping):
+        given = params
+    else:
+        raise ValueError("params must be an object")
+    schema = spec.parameters.get("properties") or {}
+    required = list(spec.parameters.get("required") or [])
+    missing = [key for key in required if key not in given]
+    if missing:
+        raise ValueError(f"missing required parameter(s): {', '.join(missing)}")
+    canonical: dict[str, Any] = {}
+    for key, field_schema in schema.items():
+        if key in given:
+            _validate_tool_parameter(key, given[key], field_schema)
+            canonical[key] = given[key]
+        elif "default" in field_schema:
+            canonical[key] = field_schema["default"]
+    return canonical
 
 #: A handled refusal is a status the client can act on, not a 500.
 TOOL_REFUSAL_STATUS = {
@@ -1170,6 +1236,8 @@ class Handler(BaseHTTPRequestHandler):
                 "request_id": request_id,
             })
             return
+        if name in DESKTOP_TOOLS and not self._require_operator():
+            return
         function = TOOL_CALLS.get(name)
         if function is None:
             self._json(500, {
@@ -1179,10 +1247,77 @@ class Handler(BaseHTTPRequestHandler):
                 "request_id": request_id,
             })
             return
-        kwargs = {key: value for key, value in payload.items()
-                  if key in spec.parameters.get("properties", {})}
+        if name in DESKTOP_TOOLS:
+            if payload.get("target_path") is not None:
+                self._json(400, {
+                    "error": {"message": "target_path is not supported for desktop tools",
+                              "type": "invalid_request_error",
+                              "code": "invalid_request"},
+                    "request_id": request_id,
+                })
+                return
+            try:
+                kwargs = _canonicalize_tool_params(name, payload)
+            except ValueError as exc:
+                self._json(400, {
+                    "error": {"message": f"bad arguments: {exc}",
+                              "type": "invalid_request_error"},
+                    "request_id": request_id,
+                })
+                return
+            try:
+                check = consume_approval(
+                    str(payload.get("approval_id") or ""), name, kwargs,
+                    cwd=os.getcwd(), mode=self.mode,
+                )
+            except ApprovalCheckFailed as exc:
+                print(f"[uhb] approval verifier failed ({exc}) [mode={self.mode}]", flush=True)
+                reason = ("the approval could not be verified: nothing was executed "
+                          "(approval_check_failed); ask for the approval again")
+                self._refuse_tool(500, reason, {
+                    "error": {"message": reason, "type": "server_error",
+                              "code": "approval_check_failed", "tool": name},
+                    "request_id": request_id,
+                })
+                return
+            if not check.ok:
+                if check.reason == "params_mismatch":
+                    reason = ("this approval was given for another action: an approval "
+                              "covers one action, not one tool — ask for it again")
+                    self._refuse_tool(409, reason, {
+                        "error": {"message": reason, "type": "forbidden",
+                                  "code": "canonical_payload_drift", "tool": name},
+                        "request_id": request_id,
+                    })
+                    return
+                if check.reason == "target_state_changed":
+                    reason = ("this approval was invalidated because the state it covered "
+                              "changed: ask for a new approval")
+                    self._refuse_tool(409, reason, {
+                        "error": {"message": reason, "type": "forbidden",
+                                  "code": "target_state_changed", "tool": name},
+                        "request_id": request_id,
+                    })
+                    return
+                reason = (f"{name} needs an approval: POST /tools/approvals first, "
+                          "then send its approval_id with the same parameters "
+                          "(single use, 120 s)")
+                self._refuse_tool(403, reason, {
+                    "error": {"message": reason, "type": "forbidden",
+                              "code": "approval_required", "tool": name,
+                              "reason": check.reason},
+                    "request_id": request_id,
+                })
+                return
+        else:
+            kwargs = {key: value for key, value in payload.items()
+                      if key in spec.parameters.get("properties", {})}
         try:
-            result = function(**kwargs)
+            if name in DESKTOP_TOOLS:
+                with _DESKTOP_EXEC_LOCK:
+                    result = function(**kwargs)
+            else:
+                result = function(**kwargs)
         except TypeError as exc:
             self._json(400, {
                 "error": {"message": f"bad arguments: {exc}", "type": "invalid_request_error"},
@@ -1215,7 +1350,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status, payload)
 
     def _require_operator(self) -> bool:
-        """Fail-closed gate for the two routes that run code; False = already answered.
+        """Fail-closed gate for code execution and desktop tools; False = already answered.
 
         Placed before anything is minted or executed, so a refusal cannot leave a nonce
         behind, and logged by code only — never with the header's value.
@@ -1243,9 +1378,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._require_operator():
             return
         tool = str(payload.get("tool") or "execute_code").strip() or "execute_code"
-        if tool != "execute_code":
-            self._json(400, {"error": {"message": "only execute_code needs an approval",
-                                       "type": "invalid_request_error"}})
+        if tool != "execute_code" and tool not in DESKTOP_TOOLS:
+            self._json(400, {"error": {
+                "message": "only execute_code and desktop_* need an approval",
+                "type": "invalid_request_error"}})
             return
         params = payload.get("params")
         if params is not None and not isinstance(params, dict):
@@ -1253,6 +1389,19 @@ class Handler(BaseHTTPRequestHandler):
                                        "type": "invalid_request_error"}})
             return
         target_path = payload.get("target_path")
+        if tool in DESKTOP_TOOLS:
+            if target_path is not None:
+                self._json(400, {"error": {
+                    "message": "target_path is not supported for desktop tools",
+                    "type": "invalid_request_error",
+                    "code": "invalid_request"}})
+                return
+            try:
+                params = _canonicalize_tool_params(tool, params)
+            except ValueError as exc:
+                self._json(400, {"error": {"message": f"bad arguments: {exc}",
+                                           "type": "invalid_request_error"}})
+                return
         if target_path is not None and not isinstance(target_path, str):
             # Une cible mal typée est refusée, jamais ignorée : ignorer `target_path`
             # silencieusement reviendrait à m'intéresser sans vérifier.
@@ -1688,7 +1837,7 @@ def serve(port: int = DEFAULT_PORT, host: str = DEFAULT_HOST) -> None:
     if not operator_secret():
         # At startup, not at the first refusal: fail-closed is only fair if the way out
         # is printed before it bites.
-        print("[uhb] execute_code will refuse every call until the operator secret exists.")
+        print("[uhb] execute_code and desktop tools will refuse every call until the operator secret exists.")
         print(operator_token_hint(), flush=True)
     try:
         server.serve_forever()
