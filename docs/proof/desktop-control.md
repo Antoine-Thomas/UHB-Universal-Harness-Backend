@@ -80,5 +80,24 @@ pip install "uhb[desktop]"                     # Windows only, optional
 PYTHONPATH=<checkout> python <script>          # the run above
 # or, through the server, under the mode that declares it:
 uhb run --mode dev --port 8101
-curl -s -X POST 127.0.0.1:8101/tools/desktop_windows -H 'Content-Type: application/json' -d '{}'
+
+# Every desktop tool is gated (approval_policy = 2). The operator secret comes from
+# $UHB_OPERATOR_TOKEN, $UHB_OPERATOR_TOKEN_FILE or ~/.uhb/operator-token; without it
+# the route answers 403 operator_token_missing. A call with the token but no
+# nonce answers 403 approval_required.
+# 1. Ask for a single-use nonce covering this exact call (120 s):
+curl -s -X POST 127.0.0.1:8101/tools/approvals \
+  -H "X-UHB-Token: $UHB_OPERATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"tool": "desktop_windows", "params": {}}'
+# -> {"approval_id": "<nonce>", "tool": "desktop_windows", "digest": "...", ...}
+# 2. Send the nonce back with the SAME parameters; a different body answers
+# 409 canonical_payload_drift, and a second call with the same nonce answers
+# 403 approval_required (single use).
+curl -s -X POST 127.0.0.1:8101/tools/desktop_windows \
+  -H "X-UHB-Token: $UHB_OPERATOR_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"approval_id": "<approval_id>"}'
 ```
+
+Measured against UHB main after PR #35: the mint answers 200, the executed call
+answers `{"ok": true, "windows": [...]}`, and replaying the same `approval_id`
+answers 403 `approval_required` (`reason: unknown_nonce`).
