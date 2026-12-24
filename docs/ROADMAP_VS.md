@@ -1,9 +1,9 @@
 # Roadmap UHB — Visual Orchestrator (VS)
 
 **Statut : PLANNED.** Spécification technique UH/UHB finalisée ; audit d'intégration VS-0
-réalisé en lecture seule le 2026-12-23 (constats repris dans `docs/ROADMAP_VS.md` et dans la
-roadmap UH, section « VS — UH Visual Studio »). Aucun code VS n'existe à ce jour : ce fichier
-inscrit le chantier, il n'annonce aucune livraison.
+réalisé en lecture seule le 2026-12-23 (rapport d'audit hors dépôt, dossier
+`UH_AUDIT_AMELIORATIONS` ; la roadmap UH porte la section « VS — UH Visual Studio »). Aucun
+code VS n'existe à ce jour : ce fichier inscrit le chantier, il n'annonce aucune livraison.
 
 UH Visual Studio est un sous-système de production visuelle, indépendant de P0-5 : UH pilote
 l'expérience (créer, retoucher, galerie, voix), **UHB contrôle les permissions,
@@ -52,6 +52,14 @@ processus : chaque moteur tourne comme service séparé, joint par un adaptateur
   `/visual/*` s'ajoutent en branches explicites.
 - `uhb/core/router.py` et `uhb/hub/modes/` : la politique de modes reste la source des
   permissions.
+
+## Prérequis avant VS-1 et VS-2
+
+Le lot « surface réseau » UHB (audit du 2026-12-24) doit être livré avant VS-1 et VS-2 : il
+refuse `Origin: null` sur tous les POST et valide l'en-tête `Host`. Les routes `/visual/*`
+ajoutées à `uhb/entrypoints/server.py` hériteraient sinon du défaut `Origin: null`, et les
+adaptateurs fal et Replicate engagent des dépenses réelles : tant que ce lot n'est pas livré,
+aucun adaptateur distant n'est activé et aucune route `/visual/*` n'est exposée.
 
 ## Lots UHB
 
