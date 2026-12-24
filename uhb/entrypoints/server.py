@@ -14,10 +14,13 @@ Loopback is not a boundary against the browser. Any page the user has open can
 POST to ``127.0.0.1`` without a preflight (a ``text/plain`` body is a simple
 request), so a turn could be spent on someone else's page: the response stays
 unreadable cross-origin, the tokens do not. Two checks close that: a POST whose
-``Origin`` is neither loopback nor ``null`` is refused with 403, and a POST whose
-``Content-Type`` is not ``application/json`` is refused with 415. A request with
-no ``Origin`` at all is a non-browser client — curl, a harness — and is allowed,
-because the policy is loopback-first, not browser-first.
+``Origin`` is present but not loopback — including the opaque ``null`` of a
+sandboxed iframe — is refused with 403, and a POST whose ``Content-Type`` is not
+``application/json`` is refused with 415. A request with no ``Origin`` at all is
+a non-browser client — curl, a harness — and is allowed, because the policy is
+loopback-first, not browser-first. The ``Host`` header is held to loopback names
+too: DNS rebinding makes a foreign name reach this port, and ``/status``,
+``/runs`` and ``/machine/profile`` must not answer it.
 """
 
 from __future__ import annotations
@@ -842,6 +845,8 @@ def _run_turn(
 #: loopback port (the common case) and a page opened from disk (`null`) qualify;
 #: any other website the user visits does not get the header at all.
 LOOPBACK_ORIGIN = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$")
+#: En-tête Host admis : la boucle locale seule, avec ou sans port (DNS rebinding).
+LOOPBACK_HOST = re.compile(r"^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.IGNORECASE)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -859,6 +864,9 @@ class Handler(BaseHTTPRequestHandler):
     # -- routing --------------------------------------------------------------
 
     def do_GET(self) -> None:
+        if self._host_refused():
+            self._json(403, {"error": {"message": "host not allowed", "type": "forbidden"}})
+            return
         path = self.path.split("?")[0].rstrip("/") or "/"
         if path in ("/health", "/healthz"):
             checks = asyncio.run(Health(workspace=self.workspace or None).health()).checks
@@ -991,6 +999,10 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self) -> None:
+        if self._host_refused():
+            self._drain_body()
+            self._json(403, {"error": {"message": "host not allowed", "type": "forbidden"}})
+            return
         path = self.path.rstrip("/")
         # `/tools/<name>` is the generic call surface for the catalogue: one route
         # per tool would make the API a second registry. `/tools/execute` keeps its
@@ -1007,6 +1019,7 @@ class Handler(BaseHTTPRequestHandler):
         # Refuse before reading a byte of the body: a foreign page cannot spend
         # the operator's tokens, and a non-JSON POST is not a client we serve.
         if self._origin_refused():
+            self._drain_body()
             self._json(403, {"error": {"message": "cross-origin POST refused",
                                        "type": "forbidden"}})
             return
@@ -1758,13 +1771,44 @@ class Handler(BaseHTTPRequestHandler):
         """A POST from a foreign page is refused; no Origin header means a client.
 
         Browsers send ``Origin`` on every cross-origin POST, including the
-        ``text/plain`` simple requests that skip the preflight. curl, a harness
-        and an SDK send none — they are the intended callers.
+        ``text/plain`` simple requests that skip the preflight. An opaque
+        ``null`` origin — sandboxed iframe, page opened from disk — is a page
+        like any other for a state-changing request: refused. curl, a harness
+        and an SDK send no Origin header at all — they are the intended callers.
         """
         origin = self.headers.get("Origin", "")
         if not origin:
             return False
-        return origin != "null" and not LOOPBACK_ORIGIN.match(origin)
+        if origin == "null":
+            return True
+        return not LOOPBACK_ORIGIN.match(origin)
+
+    def _host_refused(self) -> bool:
+        """Refuse a ``Host`` that does not name the loopback interface.
+
+        The server binds loopback only; DNS rebinding makes a foreign name reach
+        this port, and ``/status``, ``/runs`` and ``/machine/profile`` must not
+        answer it. A missing Host is refused too: HTTP/1.1 requires it and every
+        loopback client (curl, http.client, a browser) sends one.
+        """
+        return not LOOPBACK_HOST.match(self.headers.get("Host", "").strip())
+
+    def _drain_body(self) -> None:
+        """Lit le corps déclaré avant de fermer sur un refus précoce.
+
+        Répondre puis fermer avec un corps non lu envoie un RST : sur Windows, le
+        client voit « connexion abandonnée » au lieu du 403. Borné pour qu'un corps
+        démesuré n'immobilise pas le fil du serveur.
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return
+        if 0 < length <= 1_048_576:
+            try:
+                self.rfile.read(length)
+            except OSError:
+                pass
 
     def _is_json(self) -> bool:
         """``application/json`` optionally followed by parameters; nothing else."""
@@ -1800,6 +1844,9 @@ class Handler(BaseHTTPRequestHandler):
         report a network failure for a route that is fine. What authorises the stop
         is the token, not this answer — a foreign origin gets no CORS header at all.
         """
+        if self._host_refused():
+            self._json(403, {"error": {"message": "host not allowed", "type": "forbidden"}})
+            return
         self.send_response(204)
         origin = self._cors_origin()
         if origin:
