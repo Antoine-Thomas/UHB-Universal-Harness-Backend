@@ -67,6 +67,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ..hub.modes import ModeRequired, ModeSpec, get_mode
 
@@ -85,6 +86,7 @@ MAX_CODE_CHARS = 200_000
 MAX_INLINE_BYTES = 1_500_000
 #: A single image larger than this is not reported at all (size only).
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
+#: First images inlined as base64 in the response; every image is listed with its url.
 MAX_IMAGES = 8
 
 #: Where run directories go: ``$UHB_RUNS_DIR`` or ``~/.uhb/runs``.
@@ -156,6 +158,8 @@ class ImageArtifact:
     mime: str
     size: int
     data_url: str | None = None
+    #: Relative GET route on the UHB server: /runs/<run>/artifacts/<relative>.
+    url: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,6 +169,7 @@ class ImageArtifact:
             "bytes": self.size,
             # None means "not inlined" — the reason is in the result's notes.
             "data_url": self.data_url,
+            "url": self.url,
         }
 
 
@@ -566,13 +571,7 @@ def _discover_images(
     if not candidates:
         return ()
     candidates.sort()
-    if len(candidates) > MAX_IMAGES:
-        notes.append(
-            f"{len(candidates) - MAX_IMAGES} image(s) beyond the first {MAX_IMAGES} "
-            f"were not reported: {', '.join(rel for _mtime, rel in candidates[MAX_IMAGES:])}"
-        )
-        candidates = candidates[:MAX_IMAGES]
-
+    inline_left = MAX_IMAGES
     found: list[ImageArtifact] = []
     for _mtime, relative in candidates:
         path = run_dir / relative
@@ -589,22 +588,36 @@ def _discover_images(
                 "not reported"
             )
             continue
+        url = f"/runs/{quote(run_dir.name, safe='')}/artifacts/{quote(relative, safe='/')}"
         data_url = None
         if include_base64:
-            if size <= MAX_INLINE_BYTES:
+            if size > MAX_INLINE_BYTES:
+                notes.append(
+                    f"{relative}: {size} bytes exceeds the {MAX_INLINE_BYTES}-byte inline "
+                    "limit — read the file from its url instead"
+                )
+            elif inline_left <= 0:
+                notes.append(
+                    f"{relative}: not inlined (only the first {MAX_IMAGES} images are "
+                    "inlined) — read the file from its url instead"
+                )
+            else:
                 try:
                     payload = base64.b64encode(path.read_bytes()).decode("ascii")
                 except OSError as exc:
                     notes.append(f"{relative}: base64 skipped ({type(exc).__name__})")
                 else:
                     data_url = f"data:{mime};base64,{payload}"
-            else:
-                notes.append(
-                    f"{relative}: {size} bytes exceeds the {MAX_INLINE_BYTES}-byte inline "
-                    "limit — read the file from its path instead"
-                )
+                    inline_left -= 1
         found.append(
-            ImageArtifact(path=path, relative=relative, mime=mime, size=size, data_url=data_url)
+            ImageArtifact(
+                path=path,
+                relative=relative,
+                mime=mime,
+                size=size,
+                data_url=data_url,
+                url=url,
+            )
         )
     return tuple(found)
 
