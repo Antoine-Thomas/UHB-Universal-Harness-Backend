@@ -110,3 +110,22 @@ def test_the_artifact_route_serves_the_run_image_and_refuses_escapes(
     ):
         status, _headers, _body = _get(server, refused)
         assert status == 404, (refused, status)
+
+
+def test_an_oversized_artifact_is_refused_before_reading_it(
+    runs_dir: Path, server: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Un fichier au-delà de MAX_IMAGE_BYTES doit être refusé par stat, sans lecture."""
+    result = execute_code(WRITE_PNG, mode="dev")
+    monkeypatch.setattr(tool, "MAX_IMAGE_BYTES", 10)
+
+    def boom(self: Path) -> bytes:
+        raise AssertionError(
+            f"read_bytes appelé sur {self} avant le contrôle de taille"
+        )
+
+    monkeypatch.setattr(Path, "read_bytes", boom)
+
+    status, _headers, _body = _get(server, result.images[0].url)
+
+    assert status == 404

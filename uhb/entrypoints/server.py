@@ -1025,11 +1025,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": {"message": "not found", "type": "not_found"}})
             return
         try:
+            size = target.stat().st_size
+        except OSError:
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        if size > tool.MAX_IMAGE_BYTES:
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        try:
             body = target.read_bytes()
         except OSError:
             self._json(404, {"error": {"message": "not found", "type": "not_found"}})
             return
         if len(body) > tool.MAX_IMAGE_BYTES:
+            # Ceinture et bretelles : le fichier a pu grandir entre stat et lecture.
             self._json(404, {"error": {"message": "not found", "type": "not_found"}})
             return
         self.send_response(200)
