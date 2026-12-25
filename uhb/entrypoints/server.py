@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 from uuid import uuid4
 
 from .. import __version__
@@ -906,6 +906,9 @@ class Handler(BaseHTTPRequestHandler):
                 approval_policy=APPROVAL_POLICY,
             ))
             return
+        if path.startswith("/runs/") and "/artifacts/" in path:
+            self._run_artifact(path)
+            return
         if path == "/runs":
             # The lifecycle of `~/.uhb/runs`: what exists, what weighs what, and the
             # policy in force. Reads only - closing and pruning are POSTs.
@@ -987,6 +990,62 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/pdf")
         self.send_header("Content-Disposition", 'attachment; filename="MANUEL_UHB.pdf"')
         self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _run_artifact(self, path: str) -> None:
+        """GET ``/runs/<run>/artifacts/<relative>``: one image written by a run.
+
+        Lecture seule, boucle locale (la garde Host est déjà passée) : un cockpit peut
+        afficher une image même trop grande pour le base64 inline. Tout chemin hors du
+        dossier du run, hors images ou hors ``runs_root`` répond 404.
+        """
+        from ..tools import execute as tool
+
+        match = re.match(r"^/runs/([A-Za-z0-9._-]+)/artifacts/(.+)$", unquote(path))
+        if not match:
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        run_id, relative = match.groups()
+        parts = Path(relative).parts
+        if run_id in (".", "..") or ".." in parts or relative.startswith(".mpl/"):
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        mime = tool.IMAGE_MIME.get(Path(relative).suffix.lower())
+        if not mime or Path(relative).name in tool.HARNESS_FILES:
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        root = tool.runs_root().resolve()
+        run_dir = (root / run_id).resolve()
+        if run_dir.parent != root or not run_dir.is_dir():
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        target = (run_dir / relative).resolve()
+        if not target.is_relative_to(run_dir) or not target.is_file():
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        try:
+            size = target.stat().st_size
+        except OSError:
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        if size > tool.MAX_IMAGE_BYTES:
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        if len(body) > tool.MAX_IMAGE_BYTES:
+            # Ceinture et bretelles : le fichier a pu grandir entre stat et lecture.
+            self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(body)
 
