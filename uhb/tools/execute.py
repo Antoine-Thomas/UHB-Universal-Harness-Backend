@@ -603,12 +603,12 @@ def _discover_images(
             if size > MAX_INLINE_BYTES:
                 notes.append(
                     f"{relative}: {size} bytes exceeds the {MAX_INLINE_BYTES}-byte inline "
-                    "limit — read the file from its url instead"
+                    "limit; image was not included inline"
                 )
             elif inline_left <= 0:
                 notes.append(
                     f"{relative}: not inlined (only the first {MAX_IMAGES} images are "
-                    "inlined) — read the file from its url instead"
+                    "inlined)"
                 )
             else:
                 try:
