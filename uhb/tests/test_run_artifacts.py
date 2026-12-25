@@ -129,3 +129,17 @@ def test_an_oversized_artifact_is_refused_before_reading_it(
     status, _headers, _body = _get(server, result.images[0].url)
 
     assert status == 404
+
+
+def test_an_external_workdir_gets_no_artifact_url(
+    tmp_path: Path, runs_dir: Path
+) -> None:
+    """Un workdir hors de runs_root() ne doit pas annoncer une fausse URL /runs/<nom>."""
+    external = tmp_path / "external"
+    external.mkdir()
+
+    result = execute_code(WRITE_PNG, mode="dev", workdir=external)
+
+    assert [image.relative for image in result.images] == ["chart.png"]
+    assert result.images[0].url == ""
+    assert any("artifact url not published" in note for note in result.notes)
