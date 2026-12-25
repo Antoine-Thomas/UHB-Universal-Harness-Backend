@@ -169,7 +169,7 @@ def test_an_external_workdir_gets_no_artifact_url(
 
     assert [image.relative for image in result.images] == ["chart.png"]
     assert result.images[0].url == ""
-    assert any("artifact url not published" in note for note in result.notes)
+    assert any("no artifact link published" in note for note in result.notes)
 
 
 def test_an_svg_artifact_is_served_as_an_attachment_never_inline(

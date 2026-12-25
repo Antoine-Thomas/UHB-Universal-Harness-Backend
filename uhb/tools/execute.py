@@ -595,7 +595,7 @@ def _discover_images(
         else:
             url = ""
             notes.append(
-                f"{relative}: artifact url not published "
+                f"{relative}: no artifact link published "
                 f"(working directory {run_dir} is not a direct run under {root})"
             )
         data_url = None
