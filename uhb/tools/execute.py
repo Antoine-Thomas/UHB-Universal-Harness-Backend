@@ -571,6 +571,8 @@ def _discover_images(
     if not candidates:
         return ()
     candidates.sort()
+    root = runs_root().resolve()
+    direct_run = run_dir.parent == root
     inline_left = MAX_IMAGES
     found: list[ImageArtifact] = []
     for _mtime, relative in candidates:
@@ -588,7 +590,14 @@ def _discover_images(
                 "not reported"
             )
             continue
-        url = f"/runs/{quote(run_dir.name, safe='')}/artifacts/{quote(relative, safe='/')}"
+        if direct_run:
+            url = f"/runs/{quote(run_dir.name, safe='')}/artifacts/{quote(relative, safe='/')}"
+        else:
+            url = ""
+            notes.append(
+                f"{relative}: no artifact link published "
+                f"(working directory {run_dir} is not a direct run under {root})"
+            )
         data_url = None
         if include_base64:
             if size > MAX_INLINE_BYTES:
