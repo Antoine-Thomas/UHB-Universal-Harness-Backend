@@ -89,6 +89,33 @@ def test_images_beyond_the_inline_cap_stay_listed_with_a_url(runs_dir: Path) -> 
     assert any("not inlined" in note for note in result.notes)
 
 
+def test_external_workdir_fallback_notes_do_not_promise_an_artifact_url(
+    runs_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tool, "MAX_INLINE_BYTES", len(PNG_1X1))
+    code = (
+        "import base64\n"
+        + f"png = base64.b64decode({base64.b64encode(PNG_1X1).decode()!r})\n"
+        + "\n".join(
+            f"open('frame_{index:02d}.png', 'wb').write("
+            + ("png * 2" if index == 9 else "png")
+            + ")"
+            for index in range(10)
+        )
+    )
+
+    result = execute_code(
+        code,
+        mode="dev",
+        workdir=tmp_path / "external-workdir",
+        include_base64=True,
+    )
+
+    assert any("inline limit" in note for note in result.notes)
+    assert any("not inlined" in note for note in result.notes)
+    assert all("url" not in note.lower() for note in result.notes)
+
+
 def test_the_artifact_route_serves_the_run_image_and_refuses_escapes(
     runs_dir: Path, server: int
 ) -> None:
