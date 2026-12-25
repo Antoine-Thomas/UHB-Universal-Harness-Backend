@@ -129,3 +129,24 @@ def test_an_oversized_artifact_is_refused_before_reading_it(
     status, _headers, _body = _get(server, result.images[0].url)
 
     assert status == 404
+
+
+def test_an_svg_artifact_is_served_as_an_attachment_never_inline(
+    runs_dir: Path, server: int
+) -> None:
+    """Un SVG vectoriel se telecharge (attachment + CSP), un PNG reste servable."""
+    svg_code = (
+        "open('scene.svg', 'w', encoding='utf-8').write("
+        "'<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">"
+        "<path d=\"M0 0 L10 10\"/></svg>')\n"
+    )
+    result = execute_code(svg_code, mode="dev")
+
+    assert [image.mime for image in result.images] == ["image/svg+xml"]
+    status, headers, body = _get(server, result.images[0].url)
+
+    assert status == 200 and b"<svg" in body
+    assert headers["content-type"] == "image/svg+xml"
+    assert headers["content-disposition"] == 'attachment; filename="scene.svg"'
+    assert headers["content-security-policy"].startswith("default-src 'none'")
+    assert headers["x-content-type-options"] == "nosniff"

@@ -1046,6 +1046,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        if mime == "image/svg+xml":
+            # A vector file is a document: navigating to it on this loopback origin
+            # would execute any embedded script. Force the download and forbid every
+            # active capability; the bytes are still readable by a client fetch.
+            safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(relative).name) or "artifact.svg"
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_name}"')
+            self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
         self.end_headers()
         self.wfile.write(body)
 
