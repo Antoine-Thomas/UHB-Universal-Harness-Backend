@@ -11,19 +11,19 @@ if ($env:UHB_PYTHON) {
     foreach ($candidate in @("py", "python", "python3")) {
         $found = Get-Command $candidate -ErrorAction SilentlyContinue
         if (-not $found) { continue }
-        $probe = @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)")
-        if ($candidate -eq "py") { $probe = @("-3.11") + $probe }
+        $probe = @("-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)")
+        if ($candidate -eq "py") { $probe = @("-3.10") + $probe }
         & $candidate @probe 2>$null
         if ($LASTEXITCODE -eq 0) { $python = $candidate; break }
     }
 }
 
 if (-not $python) {
-    Write-Error "UHB needs Python 3.11 or newer on PATH (or set UHB_PYTHON)."
+    Write-Error "UHB needs Python 3.10 or newer on PATH (or set UHB_PYTHON)."
     exit 1
 }
 
-$invoke = if ($python -eq "py") { @("py", "-3.11") } else { @($python) }
+$invoke = if ($python -eq "py") { @("py", "-3.10") } else { @($python) }
 $exe = $invoke[0]
 $prefix = @()
 if ($invoke.Length -gt 1) { $prefix = $invoke[1..($invoke.Length - 1)] }

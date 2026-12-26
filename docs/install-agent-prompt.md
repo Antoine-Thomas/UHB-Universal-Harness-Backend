@@ -20,7 +20,7 @@ checked *before* anything is installed.
 **`install.sh` trusts `$PYTHON`, and `python3` is not always a suitable one.**
 `install.sh:51` reads `PYTHON="${PYTHON:-python3}"`. On a machine where `python3`
 resolves to a harness venv, the project `.venv` is built from that interpreter
-instead of a real CPython 3.11+. Pass `PYTHON` explicitly.
+instead of a real CPython 3.10+. Pass `PYTHON` explicitly.
 
 **There is no `.env` loader.** Configuration is `uhb/config.yaml`, or the path in
 `$UHB_CONFIG`; credentials are read from the process environment by variable
@@ -39,17 +39,17 @@ breaking the existing environment and without assuming the checkout is complete.
 
 Repo    : Antoine-Thomas/UHB-Universal-Harness-Backend
 Package : uhb-harness (PyPI) — the command is `uhb`
-Requires: Python >= 3.11, git.
+Requires: Python >= 3.10, git.
 
 ## 0. Environment detection (show raw output)
 - OS: Windows (Git Bash or PowerShell), macOS, Linux.
-- Python candidates >= 3.11 only. On Windows, `python3` may be a harness venv
-  without pip — do NOT use it. Find a real Python 3.11+ and pass it explicitly to
+- Python candidates >= 3.10 only. On Windows, `python3` may be a harness venv
+  without pip — do NOT use it. Find a real Python 3.10+ and pass it explicitly to
   install.sh (see §2).
 - Verify the candidate before trusting it:
     <python> -c "import sys; print(sys.version)"
     <python> -m pip --version
-- No Python >= 3.11 available: STOP, install one (winget/brew/apt), rerun.
+- No Python >= 3.10 available: STOP, install one (winget/brew/apt), rerun.
 
 ## 1. Repo state (clone, or fast-forward in place)
 Set REPO = the target directory.
@@ -86,7 +86,7 @@ harness venv without pip. Always pass PYTHON explicitly.
     PYTHON="C:/Users/<user>/AppData/Local/Programs/Python/Python311/python.exe" \
       ./install.sh --with-yaml
   macOS / Linux:
-    PYTHON=python3.11 ./install.sh --with-yaml
+    PYTHON=python3.10 ./install.sh --with-yaml
 
 Options read from install.sh (an unknown option exits 2 — do not invent one):
   --dry-run        print the commands, change nothing
@@ -187,7 +187,7 @@ none. Export the variable in the shell that launches `uhb`; never echo a value.
 | Guard | Failure it prevents |
 | --- | --- |
 | Precondition on `pyproject.toml` + `install.sh` | installing from a documentation-only commit — the blocker actually seen on a clone 8 commits behind whose tree held no `uhb/` at all |
-| `PYTHON=` passed explicitly | `.venv` built from a harness venv instead of CPython 3.11+ |
+| `PYTHON=` passed explicitly | `.venv` built from a harness venv instead of CPython 3.10+ |
 | `merge --ff-only`, never `reset` | matches `uhb update`, which has no `--force` and no `reset` |
 | Wrapper before PATH edit | reordering the Path changes which `hermes` the host harness resolves |
 | Two wrappers on Windows | `where.exe` reports the `.cmd`, and bash still answers "command not found" |

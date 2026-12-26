@@ -25,7 +25,7 @@ ni `install.sh`. Toute tentative d'installation échoue alors sur
 **`install.sh` fait confiance à `$PYTHON`, et `python3` n'est pas toujours le bon.**
 `install.sh:51` lit `PYTHON="${PYTHON:-python3}"`. Sur une machine où `python3`
 pointe vers un venv de harness, le `.venv` du projet est construit avec cet
-interpréteur au lieu d'un vrai CPython 3.11+. Passer `PYTHON` explicitement.
+interpréteur au lieu d'un vrai CPython 3.10+. Passer `PYTHON` explicitement.
 
 **Il n'y a pas de chargeur `.env`.** La configuration est `uhb/config.yaml`, ou le
 chemin indiqué dans `$UHB_CONFIG` ; les identifiants sont lus dans
@@ -47,17 +47,17 @@ complet.
 
 Dépôt     : Antoine-Thomas/UHB-Universal-Harness-Backend
 Paquet    : uhb-harness (PyPI) — la commande est `uhb`
-Prérequis : Python >= 3.11, git.
+Prérequis : Python >= 3.10, git.
 
 ## 0. Détection de l'environnement (sortie brute)
 - OS : Windows (Git Bash ou PowerShell), macOS, Linux.
-- Candidats Python >= 3.11 uniquement. Sous Windows, `python3` peut être un venv
-  de harness sans pip — ne l'utilise PAS. Trouve un vrai Python 3.11+ et passe-le
+- Candidats Python >= 3.10 uniquement. Sous Windows, `python3` peut être un venv
+  de harness sans pip — ne l'utilise PAS. Trouve un vrai Python 3.10+ et passe-le
   explicitement à install.sh (voir §2).
 - Vérifie le candidat avant de lui faire confiance :
     <python> -c "import sys; print(sys.version)"
     <python> -m pip --version
-- Aucun Python >= 3.11 : STOP, en installer un (winget/brew/apt), relancer.
+- Aucun Python >= 3.10 : STOP, en installer un (winget/brew/apt), relancer.
 
 ## 1. État du dépôt (clone, ou fast-forward sur place)
 REPO = le répertoire cible.
@@ -94,7 +94,7 @@ un venv de harness sans pip. Passe toujours PYTHON explicitement.
     PYTHON="C:/Users/<user>/AppData/Local/Programs/Python/Python311/python.exe" \
       ./install.sh --with-yaml
   macOS / Linux :
-    PYTHON=python3.11 ./install.sh --with-yaml
+    PYTHON=python3.10 ./install.sh --with-yaml
 
 Options lues dans install.sh (une option inconnue sort en code 2 — n'en invente
 pas) :
@@ -202,7 +202,7 @@ lance `uhb` ; n'affiche jamais une valeur.
 | Garde | L'échec qu'elle évite |
 | --- | --- |
 | Précondition `pyproject.toml` + `install.sh` | installer depuis un commit de documentation seule — le blocage réellement observé sur un clone 8 commits en retard dont l'arbre ne contenait aucun `uhb/` |
-| `PYTHON=` passé explicitement | `.venv` construit depuis un venv de harness au lieu de CPython 3.11+ |
+| `PYTHON=` passé explicitement | `.venv` construit depuis un venv de harness au lieu de CPython 3.10+ |
 | `merge --ff-only`, jamais `reset` | aligné sur `uhb update`, qui n'a ni `--force` ni `reset` |
 | Wrapper avant édition du PATH | réordonner le Path change le `hermes` que le harness hôte résout |
 | Deux wrappers sous Windows | `where.exe` trouve le `.cmd`, et bash répond quand même "command not found" |
