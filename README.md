@@ -50,10 +50,10 @@ On Windows with Git Bash, the one-shot `--recurse-submodules` clone can fail wit
 `not a git repository: /tmp/...` — a quirk of the submodule helper, not of this repository.
 Clone, then `git submodule update --init`, in two steps.
 
-**Known discrepancy, stated rather than hidden:** `pyproject.toml` declares
-`requires-python = ">=3.10"` and CI tests 3.10 to 3.13, while `install.sh` refuses anything below
-3.11 (`PYTHON_MIN="3.11"`). Either the installer is too strict or the contract is too generous;
-that arbitration is open, and this README follows `pyproject.toml`, which is what pip enforces.
+**Python floor, stated once:** `pyproject.toml` declares
+`requires-python = ">=3.10"`, CI tests 3.10 to 3.13, and every installer
+(`install.sh`, `install_services.sh`, `install_services.ps1`) enforces the same
+`>=3.10` floor. A new Python requirement changes all of them together.
 
 ## The CLI
 

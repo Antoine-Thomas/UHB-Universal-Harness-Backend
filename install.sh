@@ -2,7 +2,7 @@
 # UHB — Universal Harness Backend :: installer
 #
 # What it does, in order:
-#   1. checks Python >= 3.11
+#   1. checks Python >= 3.10
 #   2. creates .venv next to this script (never touches the system Python)
 #   3. installs the package from this checkout, or from the git remote
 #   4. verifies the `uhb` console script answers
@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-PYTHON_MIN="3.11"
+PYTHON_MIN="3.10"
 VENV_DIR=".venv"
 EXTRA=""
 DRY_RUN=0
@@ -64,7 +64,7 @@ fi
 
 if ! "$PYTHON" - <<'PY'
 import sys
-sys.exit(0 if sys.version_info[:2] >= (3, 11) else 1)
+sys.exit(0 if sys.version_info[:2] >= (3, 10) else 1)
 PY
 then
   say "error: Python ${PYTHON_MIN}+ required, found $("$PYTHON" --version 2>&1)" >&2
@@ -82,9 +82,9 @@ if ! "$PYTHON" -m pip --version >/dev/null 2>&1; then
     say "error: $("$PYTHON" --version 2>&1) at $RESOLVED cannot install packages: no pip, no ensurepip." >&2
     say "       a venv created by this script would be born broken." >&2
     say "       pass a standalone interpreter, for example:" >&2
-    say "         py -3.11 -V                  (Windows launcher)" >&2
-    say "         where.exe python3.11         (Windows)" >&2
-    say "         /usr/bin/python3.11          (Unix)" >&2
+    say "         py -3.10 -V                  (Windows launcher)" >&2
+    say "         where.exe python3.10         (Windows)" >&2
+    say "         /usr/bin/python3.10          (Unix)" >&2
     say "       then: PYTHON=<that path> ./install.sh   (or --python <that path>)" >&2
     exit 1
   fi

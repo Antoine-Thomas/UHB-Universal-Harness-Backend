@@ -264,7 +264,7 @@ the RAG dependencies, and the MARI bridge built from `uhb/services/mari/bridge`.
 
 ## Install
 
-Requires Python 3.11+. Nothing else (httpx is the only runtime dependency).
+Requires Python 3.10+. Nothing else (httpx is the only runtime dependency).
 
 ```bash
 pip install uhb-harness          # the CLI + the panel + the embedded manual
