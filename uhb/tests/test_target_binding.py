@@ -176,6 +176,7 @@ def test_the_journal_line_carries_expected_observed_path_and_cwd(
     assert "reason=target_state_changed" in out
     assert "detail=state" in out
     assert "invalidated=0" in out
+    assert f"policy={server.POLICY_VERSION}" in out
 
 
 # --------------------------------------------------------------------------- #

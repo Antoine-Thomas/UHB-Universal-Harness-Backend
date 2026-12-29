@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 
+from uhb.entrypoints import server
 from uhb.hub.modes import ModeRequired, ModeViolation, UnknownMode, get_mode
 from uhb.tests.conftest import _Server
 from uhb.tools import CodeExecutionError, execute_code
@@ -767,4 +768,86 @@ def test_an_approval_refusal_is_journaled_without_the_code(http_server, capsys) 
     journal = capsys.readouterr().out
     assert "[uhb] tools/execute refused (403)" in journal
     assert "approval" in journal
+    assert f"policy={server.POLICY_VERSION}" in journal
     assert "should-not-be-logged" not in journal, "the snippet never reaches the journal"
+
+
+def test_a_payload_drift_refusal_journals_policy_version(http_server, capsys) -> None:
+    http_server.serve_mode("dev")
+    nonce = http_server.approval(params={"code": "print('one')"})
+
+    status, data = http_server.post_unapproved(
+        "/tools/execute", {"code": "print('two')", "approval_id": nonce}
+    )
+
+    journal = capsys.readouterr().out
+    assert status == 409, data
+    assert data["error"]["code"] == "canonical_payload_drift"
+    assert f"policy={server.POLICY_VERSION}" in journal
+    for forbidden in ("policy", "expected", "observed", "path", "cwd", "digest"):
+        assert forbidden not in data["error"], (forbidden, data)
+
+
+def test_a_target_state_refusal_journals_policy_version(
+    http_server, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    http_server.serve_mode("dev")
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / "a.txt"
+    target.write_text("one", encoding="utf-8")
+    status, minted = http_server.post_unapproved(
+        "/tools/approvals",
+        {
+            "tool": "execute_code",
+            "params": {"code": "print(1)"},
+            "target_path": str(target),
+        },
+    )
+    assert status == 200, minted
+    target.write_text("two", encoding="utf-8")
+
+    status, data = http_server.post_unapproved(
+        "/tools/execute",
+        {
+            "code": "print(1)",
+            "approval_id": minted["approval_id"],
+            "target_path": str(target),
+        },
+    )
+
+    journal = capsys.readouterr().out
+    assert status == 409, data
+    assert data["error"]["code"] == "target_state_changed"
+    lines = [
+        line
+        for line in journal.splitlines()
+        if "tools/execute refused (409 target_state_changed" in line
+    ]
+    assert lines, journal
+    assert all(f"policy={server.POLICY_VERSION}" in line for line in lines)
+    for forbidden in ("policy", "expected", "observed", "path", "cwd"):
+        assert forbidden not in data["error"], (forbidden, data)
+
+
+def test_a_mint_refusal_journals_policy_version(
+    http_server, tmp_path: Path, capsys
+) -> None:
+    http_server.serve_mode("dev")
+    outside = tmp_path / "outside.txt"
+
+    status, data = http_server.post_unapproved(
+        "/tools/approvals",
+        {
+            "tool": "execute_code",
+            "params": {"code": "print(1)"},
+            "target_path": str(outside),
+        },
+    )
+
+    journal = capsys.readouterr().out
+    assert status == 403, data
+    assert data["error"]["code"] == "target_outside_workspace"
+    assert "[uhb] approvals refused" in journal
+    assert f"policy={server.POLICY_VERSION}" in journal
+    for forbidden in ("policy", "expected", "observed", "path", "cwd"):
+        assert forbidden not in data["error"], (forbidden, data)

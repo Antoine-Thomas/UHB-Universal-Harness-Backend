@@ -222,7 +222,7 @@ def _broken(monkeypatch, value=None, error=None):
 
 
 def test_a_crashing_verifier_refuses_the_run_with_a_typed_500(
-    http_server: _Server, tmp_path, monkeypatch: pytest.MonkeyPatch
+    http_server: _Server, tmp_path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     """La traceback ne part pas dans la réponse, et surtout rien ne s'exécute.
 
@@ -239,8 +239,10 @@ def test_a_crashing_verifier_refuses_the_run_with_a_typed_500(
         {"code": f"open(r'{target}', 'w').write('x')", "approval_id": nonce},
     )
 
+    journal = capsys.readouterr().out
     assert status == 500
     assert data["error"]["code"] == "approval_check_failed"
+    assert f"policy={server.POLICY_VERSION}" in journal
     assert "TypeError" not in json.dumps(data), "aucun détail interne dans la réponse"
     assert "boom" not in json.dumps(data)
     assert not target.exists(), "un vérificateur en panne ne doit rien exécuter"
@@ -289,7 +291,7 @@ def test_the_nonce_is_burned_even_when_the_check_failed(
 
 
 def test_a_crashing_verifier_at_mint_is_refused_with_a_typed_500(
-    http_server: _Server, monkeypatch: pytest.MonkeyPatch
+    http_server: _Server, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     """Le mint calcule aussi l'empreinte : une panne là doit répondre, pas couper."""
     _broken(monkeypatch, error=RuntimeError("cannot hash"))
@@ -298,6 +300,8 @@ def test_a_crashing_verifier_at_mint_is_refused_with_a_typed_500(
         "/tools/approvals", {"tool": "execute_code", "params": {"code": "print(1)"}}
     )
 
+    journal = capsys.readouterr().out
     assert status == 500
     assert data["error"]["code"] == "approval_check_failed"
+    assert f"policy={server.POLICY_VERSION}" in journal
     assert "approval_id" not in data, "aucun nonce n'est émis par un vérificateur cassé"
