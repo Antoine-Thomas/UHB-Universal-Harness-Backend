@@ -627,15 +627,10 @@ def consume_approval(
             invalidated = _invalidate_all()
             _TOMBSTONES[nonce] = entry.expiry
             print(
-                "[uhb] approval invalidated — expected={expected} observed={observed} "
-                "path={path} cwd={cwd} invalidated={count} reason=target_state_changed "
-                "detail=state".format(
-                    expected=entry.target_state or "",
-                    observed=requested_state or "",
-                    path=entry.target_path or "",
-                    cwd=cwd or "",
-                    count=invalidated,
-                ),
+                f"[uhb] approval invalidated — expected={entry.target_state or ''} "
+                f"observed={requested_state or ''} path={entry.target_path or ''} "
+                f"cwd={cwd or ''} invalidated={invalidated} "
+                f"reason=target_state_changed detail=state policy={POLICY_VERSION}",
                 flush=True,
             )
             return ApprovalCheck(
@@ -1350,7 +1345,10 @@ class Handler(BaseHTTPRequestHandler):
                     cwd=os.getcwd(), mode=self.mode,
                 )
             except ApprovalCheckFailed as exc:
-                print(f"[uhb] approval verifier failed ({exc}) [mode={self.mode}]", flush=True)
+                print(
+                    f"[uhb] approval verifier failed ({exc}) [mode={self.mode}] policy={POLICY_VERSION}",
+                    flush=True,
+                )
                 reason = ("the approval could not be verified: nothing was executed "
                           "(approval_check_failed); ask for the approval again")
                 self._refuse_tool(500, reason, {
@@ -1421,11 +1419,15 @@ class Handler(BaseHTTPRequestHandler):
     def _refuse_tool(self, status: int, reason: str, payload: dict[str, Any]) -> None:
         """Answer a refusal, and journal it: a 403 nobody logged is a bug nobody sees.
 
-        Only the reason and the server's mode are written - never the code, never a
-        secret. The reason is the message the client already receives, so the log
-        and the answer cannot drift apart.
+        Only the reason, the server's mode and the policy version are written - never
+        the code, never a secret. The reason is the message the client already receives,
+        so the log and the answer cannot drift apart.
         """
-        print(f"[uhb] tools/execute refused ({status}): {reason} [mode={self.mode}]", flush=True)
+        print(
+            f"[uhb] tools/execute refused ({status}): {reason} "
+            f"[mode={self.mode}] policy={POLICY_VERSION}",
+            flush=True,
+        )
         self._json(status, payload)
 
     def _require_operator(self) -> bool:
@@ -1503,7 +1505,11 @@ class Handler(BaseHTTPRequestHandler):
             # Un refus du mint est un refus : statut et code viennent de l'exception,
             # jamais d'une devinette du gestionnaire. Le détail (chemin, état) reste au
             # journal, le message au client n'en porte rien.
-            print(f"[uhb] approvals refused ({exc.status} {exc.code}) [mode={self.mode}]", flush=True)
+            print(
+                f"[uhb] approvals refused ({exc.status} {exc.code}) "
+                f"[mode={self.mode}] policy={POLICY_VERSION}",
+                flush=True,
+            )
             self._json(exc.status, {"error": {"message": exc.message,
                                               "type": "forbidden" if exc.status != 400 else "invalid_request_error",
                                               "code": exc.code,
@@ -1512,7 +1518,11 @@ class Handler(BaseHTTPRequestHandler):
         except ApprovalCheckFailed as exc:
             # E1b : le vérificateur a échoué au mint. Aucun nonce n'est créé, et le
             # client reçoit un refus typé au lieu d'une connexion coupée.
-            print(f"[uhb] approval verifier failed at mint ({exc}) [mode={self.mode}]", flush=True)
+            print(
+                f"[uhb] approval verifier failed at mint ({exc}) "
+                f"[mode={self.mode}] policy={POLICY_VERSION}",
+                flush=True,
+            )
             reason = ("the approval could not be issued: the verifier failed and no "
                       "nonce was created (approval_check_failed)")
             self._json(500, {"error": {"message": reason, "type": "server_error",
@@ -1619,7 +1629,10 @@ class Handler(BaseHTTPRequestHandler):
         except ApprovalCheckFailed as exc:
             # E1b : le nonce est déjà consommé (pop avant le calcul), donc un réessai ne
             # peut pas contourner ce refus. Le détail reste dans le journal.
-            print(f"[uhb] approval verifier failed ({exc}) [mode={self.mode}]", flush=True)
+            print(
+                f"[uhb] approval verifier failed ({exc}) [mode={self.mode}] policy={POLICY_VERSION}",
+                flush=True,
+            )
             reason = ("the approval could not be verified: nothing was executed "
                       "(approval_check_failed); ask for the approval again")
             self._refuse_tool(500, reason, {
@@ -1633,7 +1646,7 @@ class Handler(BaseHTTPRequestHandler):
             if check.reason == "target_state_changed":
                 print(
                     f"[uhb] tools/execute refused (409 target_state_changed "
-                    f"detail={check.detail}) [mode={self.mode}]",
+                    f"detail={check.detail}) [mode={self.mode}] policy={POLICY_VERSION}",
                     flush=True,
                 )
                 reason = ("this approval was given for a target that has changed since: "

@@ -56,6 +56,15 @@ def test_the_server_does_not_keep_a_second_copy() -> None:
     assert "POLICY_VERSION = 1" not in source, "une copie littérale est revenue dans server.py"
 
 
+def test_the_refusal_journals_reference_the_policy_constant() -> None:
+    """Le journal de refus nomme la politique via l'alias, jamais un littéral."""
+    import pathlib
+
+    source = pathlib.Path(server.__file__).read_text(encoding="utf-8")
+    assert "policy={POLICY_VERSION}" in source
+    assert "policy=2" not in source, "la version de politique ne doit pas être recopiée"
+
+
 def test_the_digest_defaults_to_that_policy() -> None:
     assert server.approval_digest("t", {"x": 1}) == server.approval_digest(
         "t", {"x": 1}, policy=contract.APPROVAL_POLICY

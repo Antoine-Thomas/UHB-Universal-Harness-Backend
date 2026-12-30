@@ -138,7 +138,7 @@ def test_an_expired_desktop_nonce_is_refused_but_the_ttl_is_the_same(
 
 
 def test_a_different_desktop_payload_is_refused_and_burns_the_nonce(
-    http_server: _Server, monkeypatch: pytest.MonkeyPatch
+    http_server: _Server, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     http_server.serve_mode("dev")
     calls: list[dict[str, Any]] = []
@@ -150,8 +150,10 @@ def test_a_different_desktop_payload_is_refused_and_burns_the_nonce(
         {"url": "https://example.org", "approval_id": nonce},
     )
 
+    journal = capsys.readouterr().out
     assert status == 409, data
     assert data["error"]["code"] == "canonical_payload_drift"
+    assert f"policy={server.POLICY_VERSION}" in journal
     assert calls == []
     after_status, after = http_server.post_unapproved(
         "/tools/desktop_open_url",
