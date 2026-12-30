@@ -32,7 +32,7 @@ Versions are read from `uhb/__init__.py` by `pyproject.toml`
 - **Journal des approbations** : chaque consommation écrit `expected=… observed=… invalidated=…
   detail=…` ; une invalidation globale purge les nonces en attente et conserve les tombstones
   jusqu'à leur échéance.
-- **Journalisation de `POLICY_VERSION` dans les refus d'approbation** (G54-c) : les journaux
+- **Journalisation de `POLICY_VERSION` dans les refus d'approbation** (G54-c, PR #45, merge `292983b`) : les journaux
   locaux des refus (invalidation, mint, échec du vérificateur, `_refuse_tool`, branches
   desktop/execute) incluent désormais `policy={POLICY_VERSION}`. Les réponses HTTP et le
   contrat de fil UH/UHB restent inchangés.
