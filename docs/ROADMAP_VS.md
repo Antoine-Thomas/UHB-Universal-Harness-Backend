@@ -4,6 +4,8 @@
 réalisé en lecture seule le 2026-12-23 (rapport d'audit hors dépôt, dossier
 `UH_AUDIT_AMELIORATIONS` ; la roadmap UH porte la section « VS — UH Visual Studio »). Aucun
 code VS n'existe à ce jour : ce fichier inscrit le chantier, il n'annonce aucune livraison.
+Le prérequis réseau de VS-1/VS-2 est désormais livré par PR #38 (`5e1ef36`) ; VS-1 à VS-7
+restent planifiés et aucune validation fonctionnelle Visual Skills n'est revendiquée.
 
 UH Visual Studio est un sous-système de production visuelle, indépendant de P0-5 : UH pilote
 l'expérience (créer, retoucher, galerie, voix), **UHB contrôle les permissions,
@@ -55,11 +57,12 @@ processus : chaque moteur tourne comme service séparé, joint par un adaptateur
 
 ## Prérequis avant VS-1 et VS-2
 
-Le lot « surface réseau » UHB (audit du 2026-12-24) doit être livré avant VS-1 et VS-2 : il
-refuse `Origin: null` sur tous les POST et valide l'en-tête `Host`. Les routes `/visual/*`
-ajoutées à `uhb/entrypoints/server.py` hériteraient sinon du défaut `Origin: null`, et les
-adaptateurs fal et Replicate engagent des dépenses réelles : tant que ce lot n'est pas livré,
-aucun adaptateur distant n'est activé et aucune route `/visual/*` n'est exposée.
+Le lot « surface réseau » UHB (audit du 2026-12-24) est **livré par PR #38** (fusion
+`5e1ef36`, 2026-12-24) : il refuse `Origin: null` sur tous les POST et valide l'en-tête
+`Host`. Le prérequis réseau est donc satisfait ; les routes `/visual/*` et les adaptateurs
+fal et Replicate restent néanmoins non implémentés et non validés : VS-1 à VS-7 demeurent
+PLANNED, aucune route `/visual/*` n'est exposée et aucun adaptateur distant n'est activé à
+ce jour.
 
 ## Lots UHB
 
