@@ -10,13 +10,8 @@ that refuses before it touches a file, and a compiled wiki that remembers.
 Harness Maxxing, OpenClaw, Hermes Agent or your own CLI plug into it — and stop
 caring which vendor's model their harness was written against.
 
-Status: **0.1.2** — wiki, modes, router and write gate are in service; this
-release adds the CLI, the panel, the embedded manual and the packaging. Every
-number below was measured on the reference machine and is reproducible with the
-command next to it.
-
-Distribution name: `uhb-harness` on PyPI (`uhb` is taken by an unrelated
-project); the command is `uhb`.
+Status: **0.4.0** (`uhb.__version__`, which `pyproject.toml` reads). Distribution name
+`uhb-harness` on PyPI — `uhb` is taken by an unrelated project; the command is `uhb`.
 
 ---
 
