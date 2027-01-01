@@ -33,9 +33,9 @@ uhb --version && uhb status
 ```
 
 The `pip` line installs the latest **release on PyPI**, which is not necessarily this repository.
-`Status: 0.4.0` above describes the code here: until 0.4.0 is published, a plain install still
-serves the previous release and `uhb --version` will not print 0.4.0. Use the checkout below if you
-want the code documented on this page.
+`Status: 0.4.0` above describes the code here; the published 0.4.0 wheel predates the commits
+merged after the `v0.4.0` tag. Use the checkout below if you want the code documented on this
+page.
 
 From a checkout — no `sudo`, never writes outside the checkout, a no-op on a second run:
 
