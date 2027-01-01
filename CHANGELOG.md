@@ -9,7 +9,22 @@ After 1.0.0, a removed or renamed route is a major version.
 Versions are read from `uhb/__init__.py` by `pyproject.toml`
 (`dynamic = ["version"]`), so a release is one edit, one tag, one GitHub release.
 
-## [0.4.0] — à publier
+## [0.4.1] — 2027-01-01
+
+### Changed
+
+- **La politique d'approbation publiée correspond au contrat embarqué** : `GET /status` annonce
+  désormais `approval_policy: 2` (`uhb/core/contract.py::APPROVAL_POLICY`, G54-c) et non plus `1`
+  comme la wheel 0.4.0 publiée le 2026-12-08 (tag `v0.4.0`, `7dc6df5`). Cette release publie main
+  (`80ac0ca`) tel quel : un UH qui exige la politique 2 (main ≥ 1.12.0) refuse fail-closed de
+  demander un nonce contre un UHB 0.4.0 de PyPI ; avec 0.4.1 les deux côtés parlent la même
+  politique. Aucune forme de fil (`contract: uh-uhb 1.0`) n'est modifiée ; la politique vit à côté
+  du bloc `contract`, comme décidé dans le contrat UH.
+- Depuis le tag `v0.4.0` : support Python 3.10 minimum (PR #43), journalisation de la version de
+  politique dans les refus (G54-c, PR #45), documentation CHANGELOG/README/roadmap (PR #44, #46,
+  #47).
+
+## [0.4.0] — 2026-12-08
 
 ### Added
 
